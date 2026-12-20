@@ -1,0 +1,19 @@
+# Options of the published LSP30858_P201 run (its qc/params.yml), without the
+# other module version pins (those come from the MCMICRO revision baked into
+# the VM image).
+workflow:
+  start-at: segmentation
+  stop-at: quantification
+options:
+  unmicst: --channel 1 --scalingFactor 0.5
+  s3seg: --area-max 5000 --expand-size 6 --maxima-footprint-size 9 --mean-intensity-min 80
+  mcquant: --masks nucleiRing.ome.tif cellRing.ome.tif cytoRing.ome.tif
+# The s3seg options above exist only in the "large" S3segmenter build that the
+# published run used (it writes nucleiRing/cellRing/cytoRing masks).
+modules:
+  watershed:
+    name: s3seg
+    container: labsyspharm/s3segmenter
+    version: 1.5.1-large
+    channel: --probMapChan
+    idxbase: 1

@@ -1,0 +1,31 @@
+# mcmicro — notes for Claude
+
+Read `README.md` first; it is the user-facing how-to and has the measured numbers.
+
+- **Goal set by the user:** from a link to a registered OME-TIFF to results in a
+  bucket with as few steps as possible, on Spot, with VM and disk destroyed
+  afterwards. Start from registered images (segmentation -> quantification), not raw cycles.
+- **One command:** `./mcmicro_spot.sh run <url> [--params params_p201.yml]`. It writes
+  `runs/<run-id>.conf` (git-ignored) and calls `plan` + `launch`.
+- **VM image:** family `mcmicro` in project `osteosarc`; first image
+  `mcmicro-65d528e-nf25-10-3-20261216`. Pins are at the top of `mcmicro_spot.sh`
+  (`NXF_VER`, `MCMICRO_REV`, `EXTRA_CONTAINERS`). `./mcmicro_spot.sh image` rebuilds
+  and only makes an image if exemplar-001 passes on the builder.
+- **Pitfalls already hit:**
+  - MCMICRO before commit 65d528e (2026-12-11) fails on Nextflow 25.10
+    (`Cannot invoke method optional() on null object`).
+  - Published LSP runs need `labsyspharm/s3segmenter:1.5.1-large`; its options and
+    `*Ring` mask names do not exist in the default S3segmenter.
+  - `-with-trace` silently writes nothing if the trace file exists; `nextflow.config` sets `overwrite`.
+  - `--publish_dir_mode link` fails unless Nextflow runs as root (container outputs are root-owned).
+  - The serial console of a stopped VM is not readable; the image build reports through a bucket object.
+  - `awk` prints large byte counts in scientific notation unless `printf "%.0f"`.
+  - A background process with a file open on the data disk makes `umount` fail; `job.sh` kills its sampler first.
+- **Tested:** full-size slide on-demand (see `../notes/2026-12-16_p201_run.md`); one-command
+  Spot run of exemplar-001 with a forced preemption (recreated, finished, disk deleted).
+- **Not tested in the cloud:** the switch to on-demand after 3 stalled spot boots;
+  skipping a finished step after a preemption (works locally); a GPU.
+- **Known gaps:** no maximum-hours cutoff for a hung run; results go to GCS only
+  (no Backblaze credentials on the VM); a failed run keeps its disk until `teardown --disk`.
+- **Local test without the cloud:** `nextflow run labsyspharm/mcmicro/exemplar.nf --name exemplar-001 --path <dir>`
+  downloads a 318 MB example that runs in about 5 minutes on 16 cores / 15 GB.

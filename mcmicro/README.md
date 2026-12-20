@@ -1,0 +1,88 @@
+# mcmicro_spot — from a link to a registered OME-TIFF to MCMICRO results, on a Spot VM
+
+## Quick start
+
+```
+cd multiplex-recipes/mcmicro
+./mcmicro_spot.sh run https://.../<slide>/registration/<slide>.ome.tif --params params_p201.yml
+./mcmicro_spot.sh status <run-id>     # run-id is printed by `run` (the file name, lowercased)
+./mcmicro_spot.sh ls                  # everything live = everything you are paying for
+```
+
+That one `run` command creates a disk sized to the image, starts a Spot VM
+from the pinned image, downloads the slide, runs MCMICRO from segmentation to
+quantification, uploads the results to
+`gs://osteosarc-private/mcmicro-spot/<run-id>/results/`, and deletes the VM and
+the disk. Nothing has to stay running on your side.
+
+- `markers.csv` is taken from `<slide>/markers.csv` (the MCMICRO layout); give
+  `--markers URL` if it lives elsewhere.
+- `--params params_p201.yml` = the options of the published LSP prostate runs.
+  Without `--params`, MCMICRO defaults are used (`params_registered.yml`).
+- `--out gs://bucket/prefix` (or `MCMICRO_SPOT_OUT`) changes where results go.
+- `--machine`, `--on-demand`, `--keep-disk`, `--id`: see `./mcmicro_spot.sh` with no arguments.
+- Several slides: call `run` once per URL; each gets its own VM and disk.
+
+Needs: `gcloud` logged in to a project you can start VMs in (the lab uses `osteosarc`), and the image family
+`mcmicro` (exists; rebuild with `./mcmicro_spot.sh image`, about 15 minutes).
+
+## If something goes wrong
+
+- **Preemption**: nothing to do. The VM group recreates the VM, Nextflow
+  `-resume` skips finished steps; the step in progress starts over. After 3
+  spot boots with no new finished step the group switches to on-demand.
+- **Failure** (Nextflow error, out of memory, bad URL): a `FAILED` event shows
+  in `status`, the VM is deleted, **the disk is kept** (it is billed) so a
+  relaunch can resume. Fix the cause, then `./mcmicro_spot.sh launch runs/<run-id>.conf`
+  (edit `MACHINE` there for more memory), or give up with
+  `./mcmicro_spot.sh teardown <run-id> --disk`.
+- Logs: `status` shows the tail; full logs are in `<out>/<run-id>/logs/`, and
+  trace / memory samples in `<out>/<run-id>/results/run_info/`.
+- Instance templates are left behind after a run. They cost nothing;
+  `teardown <run-id>` removes them.
+
+## Files
+
+- `mcmicro_spot.sh` — launcher. `runs/<run-id>.conf` is written by `run`.
+- `job.sh` — runs on the VM as its startup script (fetched from the bucket each boot).
+- `build_image.sh` — startup script of the image-builder VM.
+- `nextflow.config` — trace/report settings passed to Nextflow with `-c`.
+- `params_registered.yml`, `params_p201.yml` — MCMICRO params.
+- `p201.conf`, `smoke.conf` — hand-written configs for `plan` / `launch`.
+
+## Things worth knowing
+
+- **Versions are pinned in the image**, set at the top of `mcmicro_spot.sh`
+  (`NXF_VER`, `MCMICRO_REV`, `EXTRA_CONTAINERS`). The build runs exemplar-001
+  end to end and only makes an image if that passes. MCMICRO revisions older
+  than 65d528e (2026-12-11) fail on Nextflow 25.10.
+- **Published LSP runs use `labsyspharm/s3segmenter:1.5.1-large`**, whose options
+  (`--area-max`, `--expand-size`, ...) and `*Ring` mask names do not exist in
+  the default S3segmenter. `params_p201.yml` pins it; it is pre-pulled.
+- **Outputs are hard-linked** from the work dir (`--publish_dir_mode link`), so
+  they are not stored twice. This needs Nextflow to run as root (it does on the VM).
+- **No Nextflow resource profile** is used: one VM, steps run one after
+  another, each gets the whole machine. Memory per step is in `nf_trace.txt`
+  (`peak_rss`); whole-VM memory every 15 s is in `metrics.tsv`.
+- **Input URLs** can be `https://` (public, e.g. Backblaze friendly URLs) or `gs://`.
+  Results go to GCS only (the VM has no Backblaze credentials).
+- **GPU**: not set up in the image. UnMICST runs on CPU.
+
+## Measured: LSP30858_P201 (2026-12-16)
+
+299 GB registered image, 65 channels, about 61,500 x 55,600 px; on-demand
+`n2-highmem-32` (32 vCPU, 256 GB), 600 GB pd-balanced, `params_p201.yml`.
+Launch to VM deleted: 5 h 01 min, one boot.
+
+| step | wall | peak RSS | CPU |
+|---|---|---|---|
+| fetch from Backblaze (aria2c, 16 streams) | 19 min (263 MB/s) | | |
+| UnMICST 2.7.7, CPU | 2 h 35 min | 106 GB | ~16 cores |
+| S3segmenter 1.5.1-large | 15 min | 47 GB | ~11 cores |
+| MCquant 1.6.0 (3 masks) | 1 h 44 min | 55 GB | ~1 core |
+| upload (74 GiB) | 6 min | | |
+
+Disk used at the end: 362 GB (input 279 GiB + 21%). Whole-VM peak memory 107 GB.
+Result vs the published table: 429,046 cells vs 429,014; 338,036 cells have a
+published cell with identical centroid and area, and all but one of those have
+identical intensities in all 64 channels.

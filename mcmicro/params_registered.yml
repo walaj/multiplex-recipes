@@ -1,0 +1,6 @@
+# Default for mcmicro_spot: start from an already-registered image in
+# registration/, stop after the single-cell table. Everything else is the
+# default of the MCMICRO revision baked into the VM image.
+workflow:
+  start-at: segmentation
+  stop-at: quantification

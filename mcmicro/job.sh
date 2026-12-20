@@ -1,0 +1,196 @@
+#!/bin/bash
+# mcmicro_spot job script. Runs as the startup script of the VM that
+# mcmicro_spot.sh creates (fetched from the bucket at boot, so it can be fixed
+# without recreating anything). The VM is a managed instance group of size 1:
+# when a Spot VM is preempted the group recreates it, this script runs again
+# and Nextflow `-resume` skips every pipeline step that already finished.
+# All state is on the data disk; small marker files are mirrored to the bucket.
+#
+#   attach + (first time) format the data disk
+#   fetch   registered image, markers.csv, params.yml        (resumable)
+#   run     nextflow run labsyspharm/mcmicro ... -resume     (pinned revision from the VM image)
+#   upload  results, trace, memory samples -> BUCKET/results/
+#   delete  the VM group (and, if asked, the disk)
+#
+# Config is the instance metadata attribute `mcmicro-config` (shell KEY=VALUE).
+set -uo pipefail
+exec >> /var/log/mcmicro_job.log 2>&1
+
+MD=http://metadata.google.internal/computeMetadata/v1
+md() { curl -sf -H Metadata-Flavor:Google "$MD/$1"; }
+log() { echo "[$(date -u +%FT%TZ)] $*"; }
+
+md instance/attributes/mcmicro-config > /run/mcmicro-config.env || { log "FATAL: no mcmicro-config metadata"; exit 1; }
+set -a; source /run/mcmicro-config.env; source /opt/mcmicro_env; set +a
+ME=$(md instance/name)
+ZONE=$(md instance/zone | sed 's#.*/##')
+MACHINE=$(md instance/machine-type | sed 's#.*/##')
+MIG=$(md instance/attributes/created-by | sed 's#.*/##')
+[[ $(md instance/scheduling/preemptible) == TRUE ]] && MODEL=SPOT || MODEL=ONDEMAND
+MNT=/mnt/data
+S=$MNT/$SAMPLE                # the MCMICRO project directory for this sample
+G="gcloud --quiet"
+log "=== $ME ($MACHINE, $MODEL, $ZONE) run=$RUN_ID sample=$SAMPLE group=$MIG boot; mcmicro $MCMICRO_REV, nextflow $NXF_VER ==="
+
+# ---- log mirror + event markers in the bucket --------------------------------
+push_log() { gcloud storage cp -q /var/log/mcmicro_job.log "$BUCKET/logs/$ME.log" >/dev/null 2>&1; }
+( while sleep 120; do push_log; done ) &
+event() {  # event <name> [text]
+  log "EVENT $1 ${2:-}"
+  echo "$(date -u +%FT%TZ) $ME $MACHINE $MODEL $1 ${2:-}" | gcloud storage cp -q - "$BUCKET/events/$(date -u +%Y%m%dT%H%M%SZ).$1" >/dev/null 2>&1
+}
+shutting_down() {
+  [[ $(md instance/preempted) == TRUE ]] && return 0
+  case "$(systemctl is-system-running 2>/dev/null)" in stopping) return 0;; esac
+  return 1
+}
+delete_group() {  # stop billing: delete the instance group this VM belongs to (deletes this VM)
+  push_log
+  if [[ -n "$MIG" ]]; then
+    $G compute instance-groups managed delete "$MIG" --zone "$ZONE" || $G compute instances delete "$ME" --zone "$ZONE"
+  else
+    $G compute instances delete "$ME" --zone "$ZONE"
+  fi
+}
+push_diag() {  # whatever exists of trace / memory samples / nextflow log, for a post-mortem
+  [[ -d $S ]] || return 0
+  local f; for f in "$S"/nf_trace*.txt "$S"/metrics.tsv "$S"/.nextflow.log "$S"/boots.log; do
+    [[ -f $f ]] && gcloud storage cp -q "$f" "$BUCKET/results/run_info/" >/dev/null 2>&1
+  done
+}
+fatal() {  # unrecoverable: record it, keep the disk, stop the VM group
+  log "FATAL: $*"
+  if shutting_down; then log "(VM is being shut down / preempted; not a failure)"; push_log; exit 0; fi
+  event FAILED "$*"
+  push_diag
+  kill "${SAMPLER:-}" 2>/dev/null
+  sync; cd /; umount "$MNT" 2>/dev/null
+  delete_group
+  exit 1
+}
+# Preemption gives ~30 s: record it and flush.
+trap 'log "SIGTERM (preempted=$(md instance/preempted))"; sync; push_log; exit 0' TERM
+
+# ---- data disk: attach to this VM (when free), format once, mount --------------
+DEV=/dev/disk/by-id/google-mcmicro-data
+attach_disk() {
+  local i users
+  for i in $(seq 1 240); do
+    [[ -b $DEV ]] && break
+    users=$($G compute disks describe "$DISK" --zone "$ZONE" --format='value(users)' 2>/dev/null)
+    if [[ -z "$users" ]]; then
+      $G compute instances attach-disk "$ME" --zone "$ZONE" --disk "$DISK" --device-name mcmicro-data 2>&1 | tail -1
+    elif [[ "$users" == */"$ME" ]]; then :
+    else log "disk $DISK still attached to ${users##*/}; waiting"
+    fi
+    sleep 5
+  done
+  [[ -b $DEV ]] || return 1
+  if ! blkid "$DEV" >/dev/null 2>&1; then
+    log "formatting $DISK"
+    mkfs.ext4 -q -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard -L mcmicro-data "$DEV" || return 1
+  fi
+  mkdir -p "$MNT"
+  mountpoint -q "$MNT" || mount -o noatime "$DEV" "$MNT" || { e2fsck -fy "$DEV"; mount -o noatime "$DEV" "$MNT"; }
+}
+attach_disk || fatal "cannot attach/mount data disk $DISK"
+mkdir -p "$S/registration"
+log "mounted: $(df -h --output=size,used,avail "$MNT" | tail -1)"
+
+# ---- repeated preemption at the same point -> switch the group to on-demand ----
+# "Same point" = same number of finished pipeline steps (or, while fetching,
+# the same number of GB on disk) as the previous MAX_SPOT_BOOTS spot boots.
+steps_done() { find "$S/work" -mindepth 3 -maxdepth 3 -name .exitcode -exec grep -lx 0 {} + 2>/dev/null | wc -l; }
+if [[ -f $S/.fetch_done ]]; then SIG="run:$(steps_done)"; else SIG="fetch:$(du -s -BG "$S/registration" | cut -f1)"; fi
+if [[ $MODEL == SPOT && -n "$MIG" && -n "${ONDEMAND_TEMPLATE:-}" ]]; then
+  same=$(tail -n "$MAX_SPOT_BOOTS" "$S/boots.log" 2>/dev/null | awk -v s="$SIG" '$3=="SPOT" && $4==s' | wc -l)
+  if (( same >= MAX_SPOT_BOOTS )); then
+    event SWITCH_ONDEMAND "$same spot boots without progress at $SIG"
+    echo "$(date -u +%FT%TZ) $ME $MODEL $SIG switch" >> "$S/boots.log"; sync; cd /; umount "$MNT"
+    $G compute instance-groups managed set-instance-template "$MIG" --zone "$ZONE" --template "$ONDEMAND_TEMPLATE" &&
+      $G compute instance-groups managed recreate-instances "$MIG" --zone "$ZONE" --instances "$ME"
+    push_log; exit 0
+  fi
+fi
+echo "$(date -u +%FT%TZ) $ME $MODEL $SIG" >> "$S/boots.log"
+event BOOT "$SIG boot $(wc -l < "$S/boots.log")"
+
+# ---- fetch: copy one object onto the disk unless a same-size copy is there -----
+remote_size() {
+  case "$1" in
+    gs://*) gcloud storage ls -l "$1" 2>/dev/null | awk 'NR==1{print $1}' ;;
+    http*)  curl -sIL "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", s}' ;;
+  esac
+}
+fetch_one() {  # fetch_one <url> <dest>
+  local url=$1 dest=$2 want have t0 rc
+  want=$(remote_size "$url"); [[ -n "$want" && "$want" != 0 ]] || return 2
+  have=$(stat -c %s "$dest" 2>/dev/null || echo -1)
+  [[ "$have" == "$want" ]] && { log "have $(basename "$dest") ($want bytes)"; return 0; }
+  t0=$(date +%s)
+  case "$url" in
+    gs://*) gcloud storage cp -q "$url" "$dest.part"; rc=$? ;;
+    http*)  # parallel ranged download; -c continues a partial file after a preemption
+            aria2c -q -c -x "${FETCH_STREAMS:-16}" -s "${FETCH_STREAMS:-16}" -k 64M --file-allocation=none \
+                   --max-tries=0 --retry-wait=5 --summary-interval=0 --console-log-level=warn \
+                   -d "$(dirname "$dest")" -o "$(basename "$dest").part" "$url"; rc=$? ;;
+  esac
+  [[ $rc == 0 && $(stat -c %s "$dest.part") == "$want" ]] || { log "fetch failed (rc=$rc): $url"; return 1; }
+  rm -f "$dest.part.aria2"; mv "$dest.part" "$dest"
+  local dt=$(( $(date +%s) - t0 + 1 ))
+  log "fetched $(basename "$dest") $want bytes in ${dt}s ($(( want / dt / 1000000 )) MB/s)"
+  echo -e "$(basename "$dest")\t$want\t$dt" >> "$S/fetch_times.tsv"
+}
+if [[ ! -f $S/.fetch_done ]]; then
+  fetch_one "$IMAGE_URL" "$S/registration/$(basename "$IMAGE_URL")" || fatal "cannot fetch $IMAGE_URL"
+  fetch_one "$MARKERS_URL" "$S/markers.csv" || fatal "cannot fetch markers $MARKERS_URL"
+  gcloud storage cp -q "$BUCKET/bundle/params.yml" "$S/params.yml" || fatal "cannot fetch params.yml"
+  touch "$S/.fetch_done"; event FETCH_DONE "$(du -sh "$S/registration" | cut -f1)"
+fi
+gcloud storage cp -q "$BUCKET/bundle/nextflow.config" "$S/spot.config" || fatal "cannot fetch nextflow.config"
+
+# ---- run -----------------------------------------------------------------------
+# Memory samples every 15 s: time, used GB, available GB, images of the running containers.
+( while sleep 15; do
+    echo -e "$(date -u +%FT%TZ)\t$(free -m | awk '/^Mem:/{printf "%.1f\t%.1f", $3/1024, $7/1024}')\t$(docker ps --format '{{.Image}}' | paste -sd,)"
+  done >> "$S/metrics.tsv" ) &
+SAMPLER=$!
+cd "$S" || fatal "no sample dir"
+if [[ ! -f $S/.run_done ]]; then
+  n=$(ls nf_trace.*.txt 2>/dev/null | wc -l); [[ -f nf_trace.txt ]] && mv nf_trace.txt "nf_trace.$n.txt"
+  log "starting nextflow (finished steps so far: $(steps_done))"
+  nextflow run labsyspharm/mcmicro -r "$MCMICRO_REV" --in "$S" --publish_dir_mode link \
+    -c "$S/spot.config" -w "$S/work" -resume -ansi-log false ${NF_PROFILE:+-profile "standard,$NF_PROFILE"} \
+    >> "$S/nextflow.out" 2>&1
+  rc=$?
+  tail -n 25 "$S/nextflow.out"
+  [[ $rc == 0 ]] || fatal "nextflow exited $rc (see logs/ and results/run_info/; relaunch resumes after the last finished step)"
+  ls "$S"/quantification/*.csv >/dev/null 2>&1 || fatal "nextflow succeeded but wrote no quantification table"
+  touch "$S/.run_done"; event RUN_DONE "$(steps_done) steps"
+fi
+
+# ---- upload --------------------------------------------------------------------
+for d in $UPLOAD; do
+  [[ -d $S/$d ]] || { log "no $d/ to upload"; continue; }
+  gcloud storage rsync -r -q "$S/$d" "$BUCKET/results/$d" || fatal "upload of $d failed"
+done
+{
+  echo "run_id=$RUN_ID sample=$SAMPLE machine=$MACHINE mcmicro=$MCMICRO_REV nextflow=$NXF_VER"
+  echo "boots: $(wc -l < boots.log)  (spot: $(grep -c ' SPOT ' boots.log), on-demand: $(grep -c ' ONDEMAND ' boots.log))"
+  echo "first boot: $(head -1 boots.log | cut -d' ' -f1)   finished: $(date -u +%FT%TZ)"
+  echo "peak memory used (GB, whole VM): $(awk -F'\t' '$2>m{m=$2} END{print m+0}' metrics.tsv)"
+  echo "disk: $(df -h --output=size,used "$MNT" | tail -1)"
+  echo "--- fetch (file, bytes, seconds)"; cat fetch_times.tsv 2>/dev/null
+  echo "--- steps (last nextflow invocation; CACHED = finished on an earlier boot)"; cat nf_trace.txt 2>/dev/null
+} > summary.txt
+gcloud storage cp -q summary.txt nf_trace*.txt nf_report.html metrics.tsv boots.log nextflow.out .nextflow.log params.yml markers.csv "$BUCKET/results/run_info/" ||
+  fatal "upload of run info failed"
+event DONE "$(ls quantification/*.csv | wc -l) quantification table(s)"
+
+# ---- teardown ------------------------------------------------------------------
+kill "$SAMPLER" 2>/dev/null; sleep 1   # it holds metrics.tsv open, which keeps the disk busy
+sync; cd /; umount "$MNT"
+if [[ ${DELETE_DISK_ON_SUCCESS:-0} == 1 ]]; then
+  $G compute instances detach-disk "$ME" --zone "$ZONE" --disk "$DISK" && $G compute disks delete "$DISK" --zone "$ZONE" && event DISK_DELETED
+fi
+delete_group
