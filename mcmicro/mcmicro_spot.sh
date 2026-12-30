@@ -15,6 +15,8 @@
 #       --batch NAME      group label shown by the dashboard (dashboard/serve.py)
 #   mcmicro_spot.sh batch <list.txt> [options]  `run` once per line (link or file; blank lines and # comments skipped);
 #                                               same options as run (not --id); batch label = file name
+#       --max-downloads N   slides downloading from Backblaze at once (default 2, 0 = no limit); the rest wait
+#                           on this computer, with no VM, so keep it on until all are launched
 #   mcmicro_spot.sh status <run-id|config> [n]  events, log tail, live resources
 #   mcmicro_spot.sh ls                          every live mcmicro VM, disk, group and template (what you are paying for)
 #   mcmicro_spot.sh teardown <run-id|config> [--disk]   delete group + templates (--disk: also the disk and an uploaded input)
@@ -31,7 +33,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cmd=${1:-}; conf=${2:-}; opt=${3:-}
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 G="gcloud --quiet"
 
 # ---- pinned software for `image` (change deliberately, then rebuild) -----------
@@ -70,11 +72,33 @@ if [[ $cmd == ls ]]; then
   exit 0
 fi
 
+# Backblaze refuses an account that downloads too much at once (7 slides did, 2 were fine), so
+# `batch` holds a slide back while B2_MAX others are still downloading from there.
+b2_downloads() {  # b2_downloads <out>: live runs still downloading from Backblaze; fails if the cloud cannot be asked
+  local groups g n=0 conf since
+  groups=$($G compute instance-groups managed list --filter 'name~^mcmicro-' --format 'value(name)' 2>/dev/null) || return 1
+  for g in $groups; do
+    conf=$(gcloud storage cat "$1/${g#mcmicro-}/bundle/run.conf" 2>/dev/null) || continue     # not under this prefix
+    [[ $conf == *IMAGE_URL=*backblazeb2.com/* ]] || continue
+    since=$(sed -n 's/^LAUNCHED=//p' <<< "$conf")
+    # downloading from launch until FETCH_DONE, or until a boot that finds the image on the disk ("run:...")
+    n=$(( n + $( { gcloud storage cat "$1/${g#mcmicro-}/events/*" 2>/dev/null || true; } | sort |
+      awk -v t="$since" 'BEGIN{d=1} $1<t{next} $5=="BOOT"{d=($6 !~ /^run:/)} $5=="FETCH_DONE"{d=0} END{print d}') ))
+  done
+  echo "$n"
+}
+
 if [[ $cmd == batch ]]; then
   list=${2:-}; [[ -f $list ]] || usage
-  shift 2; label=$(basename "${list%.*}"); args=("$@")
-  for ((k = 0; k < ${#args[@]}; k++)); do [[ ${args[k]} == --batch ]] && label=${args[k+1]}; done
-  n=0; bad=0
+  shift 2; label=$(basename "${list%.*}"); label=${label%.remaining}; out=${MCMICRO_SPOT_OUT:-gs://wala-lab-private/mcmicro-spot}; max=2; args=()
+  while (( $# )); do
+    case $1 in
+      --max-downloads) max=${2:-}; [[ $max =~ ^[0-9]+$ ]] || { echo "--max-downloads needs a number (0 = no limit)"; exit 1; }; shift 2; continue ;;
+      --batch) label=${2:-} ;;  --out) out=${2:-}; out=${out%/} ;;
+    esac
+    args+=("$1"); shift
+  done
+  todo=()
   while IFS= read -r u || [[ -n $u ]]; do
     u=${u%$'\r'}; u=${u#"${u%%[![:space:]]*}"}          # Windows line end, leading spaces
     [[ -z $u || $u == \#* ]] && continue
@@ -82,9 +106,24 @@ if [[ $cmd == batch ]]; then
       http*://*|gs://*) u=${u%%[[:space:]]*} ;;         # anything after a link is a note
       *) u=${u%%[[:space:]]#*}; u=${u%"${u##*[![:space:]]}"} ;;   # a path may contain spaces; " # note" is cut
     esac
-    n=$((n + 1)); echo "== [$n] $u"
-    "$0" run "$u" --batch "$label" "$@" < /dev/null || { bad=$((bad + 1)); echo "!! run failed for $u"; }
+    todo+=("$u")
   done < "$list"
+  n=${#todo[@]}; bad=0; mkdir -p "$HERE/runs"; rest=$HERE/runs/$label.remaining.txt
+  (( n > 0 )) || { echo "nothing to run in $list"; exit 1; }
+  trap 'echo; echo "stopped. Slides not launched yet are in $rest (check the first one with: $0 ls); continue with the same options:"; echo "  $0 batch $rest ..."; exit 130' INT TERM
+  for ((k = 0; k < n; k++)); do
+    u=${todo[k]}; printf '%s\n' "${todo[@]:k}" > "$rest"
+    if [[ $u == http*://*backblazeb2.com/* ]] && (( max > 0 )); then
+      told=0
+      until d=$(b2_downloads "$out") && (( d < max )); do
+        (( told )) || echo "[$((k + 1)) of $n] waiting: ${d:-unknown number of} Backblaze downloads running, limit $max. Keep this computer on; it goes on by itself."
+        told=1; $(command -v caffeinate >/dev/null && echo caffeinate -i) sleep "${WAIT_S:-60}"
+      done
+    fi
+    echo "== [$((k + 1)) of $n] $u"
+    "$0" run "$u" --batch "$label" ${args[@]+"${args[@]}"} < /dev/null || { bad=$((bad + 1)); echo "!! run failed for $u"; }
+  done
+  rm -f "$rest"
   echo "batch $label: $((n - bad)) of $n launched, $bad failed to launch. Watch: $HERE/dashboard/serve.py   (live resources: $0 ls)"
   exit $(( bad > 0 ))
 fi

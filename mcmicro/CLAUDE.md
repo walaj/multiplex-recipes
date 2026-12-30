@@ -39,6 +39,8 @@ Read `README.md` first; it is the user-facing how-to and has the measured number
 - **Local images (2026-12-30):** `run`/`batch` take paths; `UPLOADED=1` in the config means `$BUCKET/input/` is the
   launcher's copy, so `job.sh` deletes it after `DONE` and `teardown --disk` deletes it too. `runs/<id>.uploaded` notes what
   was uploaded. Tested with tiny files and real uploads, VMs faked; not yet with a real run.
+- **Backblaze limit (2026-12-30):** 7 slides at 16 streams each got HTTP 429 for the whole account; 5 runs failed. Now
+  `job.sh` retries (`fetch`), and `batch` holds slides back (`b2_downloads`, `--max-downloads`, default 2).
 - **Not tested in the cloud:** the switch to on-demand after 3 stalled spot boots;
   skipping a finished step after a preemption (works locally); a GPU.
 - **Known gaps:** no maximum-hours cutoff for a hung run; results go to GCS only

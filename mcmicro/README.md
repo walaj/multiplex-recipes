@@ -32,6 +32,11 @@ the disk. Nothing has to stay running on your side.
   each slide gets its own VM and disk, all at the same time (local images are uploaded one
   after the other, and each slide starts when its own upload is done). Every run is labelled
   with the batch name (the file name, or `--batch NAME`).
+  Backblaze refuses an account that downloads too much at once, so at most 2 slides download
+  from there at a time (`--max-downloads N`, 0 = no limit). The others wait with no VM, and
+  `batch` keeps running until the last one is launched: leave the computer on. If you stop it
+  (Ctrl-C), the slides not launched yet are in `runs/<batch>.remaining.txt`; run `batch` on that file.
+  `gs://` and local images are not limited.
   `prostate.txt` lists the 8 neoadjuvant prostate slides (P201 panel).
 
 ## Watching a batch: the dashboard
