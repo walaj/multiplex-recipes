@@ -31,6 +31,7 @@ PIPELINE = [           # container image substring -> step label, in pipeline or
 VM_PER_H = {"n2-highmem-32": {"SPOT": 1.2575, "ONDEMAND": 2.0962}}   # vCPU + memory
 IP_PER_H = {"SPOT": 0.0025, "ONDEMAND": 0.005}
 DISK_PER_GB_H = 0.000136986                                          # pd-balanced
+B2_EGRESS_PER_GB = 0.01    # billed to the bucket owner by Backblaze, only beyond 3x the average monthly storage
 BOOT_DISK_GB = 50
 BOOT_LAG = dt.timedelta(seconds=60)    # VM start -> BOOT event, when the VM itself is gone
 
@@ -274,6 +275,19 @@ def cost(ev, hb, conf, vm, disk, stops, t_now):
             "per_h": None if unpriced else rate, "unpriced": unpriced}
 
 
+def egress(ev, hb, conf):
+    """Most the image download can cost (USD), or None if the source has no known price.
+    Google does not charge for data coming in; Backblaze charges only beyond its free allowance."""
+    host = urllib.parse.urlparse(conf.get("IMAGE_URL", "")).hostname or ""
+    if not host.endswith(".backblazeb2.com"):
+        return None
+    n = (hb or {}).get("have") or 0
+    if not n:
+        m = next((re.match(r"([\d.]+)([GT])", e["text"]) for e in ev if e["name"] == "FETCH_DONE"), None)
+        n = float(m.group(1)) * 1024 ** (4 if m.group(2) == "T" else 3) if m else 0
+    return n / 1e9 * B2_EGRESS_PER_GB
+
+
 def derive(r, vms, disks, stops=()):
     """One run -> stage, health and the numbers the page shows."""
     ev = sorted(r["events"], key=lambda e: e["time"])
@@ -336,7 +350,8 @@ def derive(r, vms, disks, stops=()):
                "model": vm.get("scheduling", {}).get("provisioningModel", "STANDARD"),
                "machine": vm["machineType"].rsplit("/", 1)[-1]} if vm else None,
         "disk": {"name": disks[0]["name"], "size_gb": int(disks[0].get("sizeGb", 0))} if disks else None,
-        "cost": cost(ev, hb, conf, vm, disks[0] if disks else None, stops, t_now),
+        "cost": dict(cost(ev, hb, conf, vm, disks[0] if disks else None, stops, t_now),
+                     egress_max=egress(ev, hb, conf)),
         "events": ev[-12:], "has_summary": r["has_summary"],
     }
 

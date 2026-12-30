@@ -81,6 +81,17 @@
   .empty { color: var(--muted); padding: 28px; text-align: center; background: var(--panel);
            border: 1px dashed var(--line); border-radius: 10px; }
   a { color: var(--cur); }
+  .next { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-top: 8px; }
+  .next summary { cursor: pointer; padding: 10px 14px; font-weight: 600; }
+  .next summary .sub { font-weight: 400; }
+  .next .body { padding: 0 14px 12px; max-width: 980px; }
+  .next p, .next li { margin: 6px 0; font-size: 13px; }
+  .next ol, .next ul { margin: 6px 0; padding-left: 22px; }
+  .cmd { position: relative; margin: 8px 0; }
+  .cmd pre { margin: 0; padding: 10px 64px 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+             font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; }
+  .cmd button { position: absolute; top: 6px; right: 6px; font: inherit; font-size: 11.5px; padding: 2px 8px; cursor: pointer;
+                color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 </style>
 </head>
 <body>
@@ -95,6 +106,8 @@
   <div id="board"></div>
   <h2>Live cloud resources <span class="sub">(billed while they exist)</span></h2>
   <div id="res"></div>
+  <h2>What to do with the results <select id="nextRun" aria-label="Run to fill the commands in for"></select></h2>
+  <div id="next"></div>
 </main>
 <script>
 const STAGES = [
@@ -122,15 +135,17 @@ const usd = x => x == null ? "–" : "$" + x.toFixed(2);
 function costCell(r) {
   const c = r.cost;
   if (!c) return "–";
-  if (c.unpriced) return `–<div class="sub">no price for ${esc(c.unpriced)}</div><div class="sub">disk ${usd(c.disk)}</div>`;
+  const eg = c.egress_max == null ? "" : `<div class="sub" title="Backblaze download fee, not in the total: free up to 3x the bucket's average monthly storage, then $0.01/GB">+ egress up to ${usd(c.egress_max)}</div>`;
+  if (c.unpriced) return `–<div class="sub">no price for ${esc(c.unpriced)}</div><div class="sub">disk ${usd(c.disk)}</div>` + eg;
   return `<b>${usd(c.total)}</b><div class="sub">VM ${usd(c.vm)}</div><div class="sub">disk ${usd(c.disk)}</div>` +
-    (c.per_h ? `<div class="sub">now ${usd(c.per_h)}/h</div>` : "");
+    (c.per_h ? `<div class="sub">now ${usd(c.per_h)}/h</div>` : "") + eg;
 }
 function costSum(runs) {   // all runs in the selected batch, whatever stage is picked
   const cs = runs.map(r => r.cost).filter(c => c && !c.unpriced), sum = k => cs.reduce((a, c) => a + c[k], 0);
+  const eg = runs.reduce((a, r) => a + (r.cost?.egress_max || 0), 0);
   if (!cs.length) return "";
   return `<span class="meta">Estimated cost: <b>${usd(sum("total"))}</b> = VM ${usd(sum("vm"))} + disk ${usd(sum("disk"))}` +
-    ` · now ${usd(sum("per_h"))}/h` + (cs.length < runs.length ? ` · ${runs.length - cs.length} run(s) not priced` : "") + `</span>`;
+    ` · now ${usd(sum("per_h"))}/h` + (eg ? ` · plus Backblaze egress up to ${usd(eg)}` : "") + (cs.length < runs.length ? ` · ${runs.length - cs.length} run(s) not priced` : "") + `</span>`;
 }
 
 // where a run sits on the track: index of its current node
@@ -252,6 +267,7 @@ function render() {
       const id = tr.dataset.id; open.has(id) ? open.delete(id) : open.add(id); render(); });
   }
   resources(s.resources || {});
+  recipes();
 }
 
 function details(r) {
@@ -282,6 +298,103 @@ function resources(res) {
     disks.map(d => `<tr><td>disk</td><td>${esc(d.name)}${tag(d)}</td><td>${esc(d.run || "–")}</td>
       <td>${d.size_gb} GB · ${d.attached ? "attached" : "<b>not attached</b>"}</td><td>${ago(d.since)}</td></tr>`).join("") +
     `</tbody></table>`;
+}
+
+// ---- recipes for a finished run: CyLinter and Minerva Story ----------------------
+// Drawn only when the chosen run changes, so open sections and text selections survive polling.
+let nextId = null, nextDrawn = null;
+function recipes() {
+  const runs = (state.runs || []).filter(r => r.conf && r.conf.SAMPLE);
+  if (!runs.some(r => r.id === nextId)) nextId = (runs.find(r => r.stage === "done") || runs[0] || {}).id ?? null;
+  const r = runs.find(x => x.id === nextId), key = JSON.stringify([runs.map(x => [x.id, x.stage]), nextId]);
+  if (key === nextDrawn) return;
+  nextDrawn = key;
+  const sel = document.getElementById("nextRun");
+  sel.innerHTML = runs.length ? runs.map(x => `<option value="${esc(x.id)}" ${x.id === nextId ? "selected" : ""}>${esc(x.id)}${x.stage === "done" ? "" : " (not finished)"}</option>`).join("")
+                              : `<option>no runs yet: example names</option>`;
+  sel.onchange = () => { nextId = sel.value; recipes(); };
+
+  const c = r ? r.conf : {SAMPLE: "SAMPLE", PARAMS: "params_p201.yml", IMAGE_URL: "https://.../SAMPLE.ome.tif"};
+  const res = `${state.out}/${r ? r.id : "RUN-ID"}/results`;
+  const obj = /p201/.test(c.PARAMS || "") ? "cellRing" : "cell";     // mask name depends on the S3segmenter version
+  const vars = `S=${c.SAMPLE}\nD=~/mcmicro_results/$S\nIMG=/path/to/$S.ome.tif`;
+  const get = /^gs:/.test(c.IMAGE_URL) ? `gcloud storage cp "${c.IMAGE_URL}" "$IMG"` : `curl -L -C - -o "$IMG" "${c.IMAGE_URL}"`;
+  const have = r && r.stage !== "launched" && r.stage !== "fetch" && (r.heartbeat || {}).have, size = have ? ` (${gb(have)})` : "";
+  const cmd = t => `<div class="cmd"><button type="button">Copy</button><pre>${esc(t)}</pre></div>`;
+  const sec = (id, title, sub, body) => {
+    const was = document.getElementById(id);
+    return `<details class="next" id="${id}" ${was && was.open ? "open" : ""}><summary>${title} <span class="sub">${sub}</span></summary><div class="body">${body}</div></details>`;
+  };
+
+  document.getElementById("next").innerHTML =
+    sec("n-files", "1. Get the files ready", "both tools use this; do it first", `
+      <p>Both tools run on your own computer and need the registered image. Set <code>IMG</code> to your copy of it, and run the
+      later commands in the same terminal window so these names stay set.</p>` + cmd(vars) + `
+      <p>No copy yet? Download it${size}:</p>` + cmd(get) + `
+      <p>Fetch the cell table and lay the files out the way CyLinter expects. The image is linked, not copied.</p>` +
+      cmd(`mkdir -p $D/in/$S/registration $D/in/$S/quantification
+ln -sf "$IMG" $D/in/$S/registration/$S.ome.tif
+gcloud storage cp ${res}/quantification/\${S}--unmicst_${obj}.csv $D/in/$S/quantification/`) + `
+      <p>Write <code>markers.csv</code> from the table's own column names, so that they match exactly. A new cycle starts at each DNA channel.</p>` +
+      cmd(`python3 - $D/in $S <<'EOF'
+import csv, sys
+d, s = sys.argv[1:]
+cols = next(csv.reader(open(f"{d}/{s}/quantification/{s}--unmicst_${obj}.csv")))
+rows, cycle = [["channel_number", "cycle_number", "marker_name"]], 0
+for i, name in enumerate(cols[1:cols.index("X_centroid")], 1):
+    cycle += name.upper().startswith(("DNA", "DAPI", "HOECHST"))
+    rows.append([i, max(cycle, 1), name])
+for folder in (d, f"{d}/{s}"):
+    with open(f"{folder}/markers.csv", "w", newline="") as f:
+        csv.writer(f).writerows(rows)
+print(len(rows) - 1, "channels,", cycle, "cycles")
+EOF`)) +
+    sec("n-cylinter", "2. CyLinter", "remove bad cells before any analysis", `
+      <p>CyLinter drops cells spoiled by folds, debris, bubbles, blur, bad segmentation or tissue lost between cycles.
+      These commands use the lab's version, <a href="https://github.com/walaj/cylinter" target="_blank" rel="noopener">walaj/cylinter</a>,
+      which reads MCMICRO folders and runs in the browser.</p>
+      <p>Install once (Python 3.11 to 3.13):</p>` + cmd(`git clone https://github.com/walaj/cylinter ~/git/cylinter
+cd ~/git/cylinter
+python3.12 -m venv .venv && .venv/bin/pip install -e .`) + `
+      <p>Make a config from the lab's whole-slide example, then start. The port is set because CyLinter's default, 8765, is this dashboard's.</p>` +
+      cmd(`sed -e "s#^inDir:.*#inDir: $D/in#" -e "s#^outDir:.*#outDir: $D/cylinter#" \\
+  -e "s/LSP30858_P201/$S/g" -e "s/unmicst_cellRing/unmicst_${obj}/" \\
+  ~/git/cylinter/examples/LSP30858_P201_mcmicro.yml > $D/cylinter.yml
+~/git/cylinter/.venv/bin/cylinter-web $D/cylinter.yml --port 8766`) + `
+      <p>What to do in it:</p><ol>
+      <li><b>selectROIs</b>: outline folds, bubbles, debris and out-of-focus areas. With <code>delintMode: true</code>, as here, cells inside the outlines are removed.</li>
+      <li><b>intensityFilter</b> and <b>areaFilter</b>: cut the tails of the DNA signal and the cell area (debris, merged cells, fragments).</li>
+      <li><b>cycleCorrelation</b>: drop cells whose DNA signal changes between cycles, which means they moved or washed off.</li>
+      <li><b>pruneOutliers</b>: clip extreme values, marker by marker. Clustering comes after that.</li></ol>
+      <p>Before you start, check <code>markersToExclude</code> in <code>$D/cylinter.yml</code>: it should list the background channels and
+      failed antibodies of <i>this</i> slide, spelled as in <code>markers.csv</code>. The sample's condition is a placeholder there.</p>
+      <p>Choices and filtered tables are saved in <code>$D/cylinter/</code>. Stop with Ctrl-C; the same command continues where you left off.
+      <a href="https://labsyspharm.github.io/cylinter/" target="_blank" rel="noopener">CyLinter guide</a></p>`) +
+    sec("n-minerva", "3. Minerva Story", "a zoomable, annotated view of the slide to share", `
+      <p>Minerva Author makes the story; the result is a folder of web files anyone can open in a browser.
+      It uses the image, not the cell table, so it does not have to wait for CyLinter.</p>
+      <p>Simplest install: the <a href="https://github.com/labsyspharm/minerva-author/releases/latest" target="_blank" rel="noopener">Mac or Windows app</a>. From source, once:</p>` +
+      cmd(`git clone https://github.com/walaj/minerva-author ~/git/minerva-author
+cd ~/git/minerva-author
+conda env create -f requirements.yml`) + `<p>Start it (use <code>micromamba</code> in place of <code>conda</code> if that is what you have); it opens <code>localhost:2020</code>:</p>` +
+      cmd(`conda activate minerva-author-new
+python ~/git/minerva-author/src/app.py`) + `<ol>
+      <li>Import: give the image (<code>IMG</code> above), and <code>$D/in/markers.csv</code> as the optional marker_name csv so channels have names.</li>
+      <li>Make a few channel groups of 3 to 5 markers, each with one DNA channel. For the P201 panel, for example:
+        <ul><li>Tumor: DNA1, panCK, AR</li><li>T cells: DNA1, CD3e, CD4, CD8A, FOXP3</li>
+        <li>Myeloid: DNA1, CD68_1, CD163, CD11b</li><li>B cells and follicles: DNA1, CD20, CD21, CD23</li></ul>
+        Skip channels marked <code>_FAIL</code>.</li>
+      <li>Set each channel's range: raise the low end until empty background is black.</li>
+      <li>Add waypoints: a view, a group and a sentence on what to look at. Save often, preview, then publish.</li></ol>
+      <p>To look at a published story, serve its folder (opening the file directly does not work), then go to <code>localhost:8000</code>:</p>` +
+      cmd(`cd /path/to/published/story\npython3 -m http.server 8000`) + `
+      <p>To share it, put that folder on any static web host. Anyone with the link can then see the slide, so check that it may be public.
+      <a href="https://www.minerva.im" target="_blank" rel="noopener">Minerva guide</a></p>`);
+  document.querySelectorAll("#next .cmd button").forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.nextElementSibling.textContent); b.textContent = "Copied"; }
+    catch { b.textContent = "Select it"; }
+    setTimeout(() => b.textContent = "Copy", 1500);
+  });
 }
 
 async function poll() {

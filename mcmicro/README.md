@@ -42,8 +42,11 @@ you are paying for). Click a row to see its last events and a link to the result
 
 **Est. cost** is the running total per run, split into VM (CPU and memory, which are
 billed together for as long as the VM exists) and disk (data and boot disk). It is
-list price times time, not a bill: it leaves out bucket storage and network traffic.
+list price times time, not a bill: it leaves out bucket storage.
 Prices are at the top of `serve.py`; a machine type not listed there shows no price.
+**Egress up to** is the most the image download can cost, and is not in the total. Google
+does not charge for incoming data; Backblaze bills the bucket owner $0.01/GB, but only for
+downloads beyond 3x the average stored that month.
 
 `serve.py` uses only the Python standard library and your `gcloud` login. Every
 30 s it reads the run folders in the bucket (`bundle/run.conf`, `events/`,
@@ -57,6 +60,9 @@ no Spot capacity); **no heartbeat** = the VM is running but has not reported for
 
 Needs: `gcloud` logged in to a project you can start VMs in (the lab uses `osteosarc`), and the image family
 `mcmicro` (exists; rebuild with `./mcmicro_spot.sh image`, about 15 minutes).
+
+Below the runs, **What to do with the results** has recipes for CyLinter (quality control)
+and Minerva Story (a shareable view of the slide), with the commands filled in for the run you pick.
 
 ## If something goes wrong
 
