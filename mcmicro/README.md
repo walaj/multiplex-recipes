@@ -16,14 +16,21 @@ quantification, uploads the results to
 the disk. Nothing has to stay running on your side.
 
 - `markers.csv` is taken from `<slide>/markers.csv` (the MCMICRO layout); give
-  `--markers URL` if it lives elsewhere.
+  `--markers URL-or-file` if it lives elsewhere.
+- **Images on your computer**: give the path instead of a link, e.g.
+  `./mcmicro_spot.sh run ~/slides/A1.ome.tif --params params_p201.yml`. The image and its
+  `markers.csv` are uploaded to `<out>/<run-id>/input/`, and the VM starts when the upload
+  is complete, so you pay for no VM meanwhile. Keep the computer awake until then (about 7 h
+  for 300 GB at 100 Mbps). If the upload is interrupted, run the same command again. The
+  uploaded copy is deleted when the run succeeds, or with `teardown <run-id> --disk`.
 - `--params params_p201.yml` = the options of the published LSP prostate runs.
   Without `--params`, MCMICRO defaults are used (`params_registered.yml`).
 - `--out gs://bucket/prefix` (or `MCMICRO_SPOT_OUT`) changes where results go.
 - `--machine`, `--on-demand`, `--keep-disk`, `--id`: see `./mcmicro_spot.sh` with no arguments.
 - Several slides: `./mcmicro_spot.sh batch urls.txt --params params_p201.yml`
-  (one URL per line; `#` comments allowed). It calls `run` once per line, so
-  each slide gets its own VM and disk, all at the same time. Every run is labelled
+  (one link or path per line; `#` comments allowed). It calls `run` once per line, so
+  each slide gets its own VM and disk, all at the same time (local images are uploaded one
+  after the other, and each slide starts when its own upload is done). Every run is labelled
   with the batch name (the file name, or `--batch NAME`).
   `prostate.txt` lists the 8 neoadjuvant prostate slides (P201 panel).
 

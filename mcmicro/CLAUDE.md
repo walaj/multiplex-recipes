@@ -36,6 +36,9 @@ Read `README.md` first; it is the user-facing how-to and has the measured number
   Out of memory (`out_of_memory`, `memory_guard`) -> event `STEP_UP`, template swap, VM recreated; the type that was
   too small is noted in `.too_small` on the data disk. `job.sh` was run in a local container with stand-ins for
   gcloud and nextflow (11 cases, one with a real kernel kill); no step-up has happened on a real VM yet.
+- **Local images (2026-12-30):** `run`/`batch` take paths; `UPLOADED=1` in the config means `$BUCKET/input/` is the
+  launcher's copy, so `job.sh` deletes it after `DONE` and `teardown --disk` deletes it too. `runs/<id>.uploaded` notes what
+  was uploaded. Tested with tiny files and real uploads, VMs faked; not yet with a real run.
 - **Not tested in the cloud:** the switch to on-demand after 3 stalled spot boots;
   skipping a finished step after a preemption (works locally); a GPU.
 - **Known gaps:** no maximum-hours cutoff for a hung run; results go to GCS only

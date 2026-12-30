@@ -2,8 +2,10 @@
 # mcmicro_spot.sh -- from a link to a registered OME-TIFF to MCMICRO results in a
 # bucket, on a Spot VM, with nothing left running or stored afterwards.
 #
-#   mcmicro_spot.sh run <image-url> [options]   one command: disk + Spot VM + run + upload + delete everything
-#       --markers URL     markers.csv (default: ../markers.csv next to registration/)
+#   mcmicro_spot.sh run <image> [options]       one command: disk + Spot VM + run + upload + delete everything
+#                         <image> is an https:// or gs:// link, or a file on this computer: that is first uploaded
+#                         to <out>/<run-id>/input/ (no VM runs meanwhile) and deleted there when the run succeeds
+#       --markers M       markers.csv, link or file (default: ../markers.csv next to registration/, else beside the image)
 #       --params FILE     MCMICRO params.yml (default: params_registered.yml; LSP slides: params_p201.yml)
 #       --out gs://...    results go to <out>/<run-id>/results/ (default: $MCMICRO_SPOT_OUT or gs://wala-lab-private/mcmicro-spot)
 #       --machine A[,B..] machine types, smallest first; a run that runs out of memory moves to the next one
@@ -11,11 +13,11 @@
 #       --on-demand       no Spot;  --keep-disk  do not delete the data disk on success
 #       --id NAME         run id (default: from the file name)
 #       --batch NAME      group label shown by the dashboard (dashboard/serve.py)
-#   mcmicro_spot.sh batch <urls.txt> [options]  `run` once per line of the file (blank lines and # comments skipped);
+#   mcmicro_spot.sh batch <list.txt> [options]  `run` once per line (link or file; blank lines and # comments skipped);
 #                                               same options as run (not --id); batch label = file name
 #   mcmicro_spot.sh status <run-id|config> [n]  events, log tail, live resources
 #   mcmicro_spot.sh ls                          every live mcmicro VM, disk, group and template (what you are paying for)
-#   mcmicro_spot.sh teardown <run-id|config> [--disk]   delete group + templates (disk only with --disk)
+#   mcmicro_spot.sh teardown <run-id|config> [--disk]   delete group + templates (--disk: also the disk and an uploaded input)
 #   mcmicro_spot.sh image                       rebuild the VM image (pinned Nextflow + MCMICRO + containers)
 #   mcmicro_spot.sh plan|launch <config>        the two halves of `run`, from a hand-written config (see p201.conf)
 #
@@ -29,7 +31,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cmd=${1:-}; conf=${2:-}; opt=${3:-}
-usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 G="gcloud --quiet"
 
 # ---- pinned software for `image` (change deliberately, then rebuild) -----------
@@ -73,8 +75,13 @@ if [[ $cmd == batch ]]; then
   shift 2; label=$(basename "${list%.*}"); args=("$@")
   for ((k = 0; k < ${#args[@]}; k++)); do [[ ${args[k]} == --batch ]] && label=${args[k+1]}; done
   n=0; bad=0
-  while read -r u _; do
+  while IFS= read -r u || [[ -n $u ]]; do
+    u=${u%$'\r'}; u=${u#"${u%%[![:space:]]*}"}          # Windows line end, leading spaces
     [[ -z $u || $u == \#* ]] && continue
+    case $u in
+      http*://*|gs://*) u=${u%%[[:space:]]*} ;;         # anything after a link is a note
+      *) u=${u%%[[:space:]]#*}; u=${u%"${u##*[![:space:]]}"} ;;   # a path may contain spaces; " # note" is cut
+    esac
     n=$((n + 1)); echo "== [$n] $u"
     "$0" run "$u" --batch "$label" "$@" < /dev/null || { bad=$((bad + 1)); echo "!! run failed for $u"; }
   done < "$list"
@@ -83,8 +90,12 @@ if [[ $cmd == batch ]]; then
 fi
 
 if [[ $cmd == run ]]; then
-  url=${2:-}; [[ $url == http*://* || $url == gs://* ]] || usage
+  url=${2:-}; [[ -n $url && $url != -* ]] || usage
   shift 2
+  is_link() { [[ $1 == http*://* || $1 == gs://* ]]; }
+  [[ $url == "~/"* ]] && url=$HOME/${url#"~/"}          # in a list file the shell does not expand ~
+  is_link "$url" || [[ -f $url && -s $url ]] || { echo "no such file (or empty): $url"; exit 1; }
+  is_link "$url" || url=$(cd "$(dirname "$url")" && pwd)/$(basename "$url")
   r_markers=; r_params=$HERE/params_registered.yml; r_out=${MCMICRO_SPOT_OUT:-gs://wala-lab-private/mcmicro-spot}
   r_machine=n2-standard-32,n2-highmem-32; r_spot=1; r_del=1; r_id=; r_batch=
   while (( $# )); do
@@ -104,6 +115,17 @@ if [[ $cmd == run ]]; then
     case $url in */registration/*) r_markers=${url%/registration/*}/markers.csv ;; *) r_markers=$(dirname "$url")/markers.csv ;; esac
   fi
   [[ -f $r_params ]] || { echo "no params file $r_params"; exit 1; }
+  r_up=0; src=$url; src_markers=$r_markers
+  if ! is_link "$url"; then
+    [[ $sample =~ ^[A-Za-z0-9._-]+$ ]] || { echo "rename the image first: only letters, digits, . _ - in its file name ($file)"; exit 1; }
+    [[ ! -f $r_markers && -f $(dirname "$url")/markers.csv ]] && r_markers=$(dirname "$url")/markers.csv
+    src_markers=$r_markers; r_up=1
+    url=$r_out/$r_id/input/registration/$file
+  fi
+  if ! is_link "$src_markers"; then
+    [[ -s $src_markers ]] || { echo "no markers file $src_markers (give --markers FILE or URL)"; exit 1; }
+    r_up=1; r_markers=$r_out/$r_id/input/markers.csv
+  fi
   [[ $r_machine =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || { echo "bad --machine '$r_machine' (comma-separated machine types, no spaces)"; exit 1; }
   mkdir -p "$HERE/runs"; conf=$HERE/runs/$r_id.conf
   cat > "$conf" <<CONF
@@ -118,8 +140,25 @@ MACHINE=$r_machine
 SPOT=$r_spot
 DELETE_DISK_ON_SUCCESS=$r_del
 BATCH=$r_batch
+UPLOADED=$r_up
 CONF
   echo "config: $conf"
+  put() {  # put <file> <gs://object>
+    echo "uploading $1 ($(wc -c < "$1" | awk '{printf "%.1f", $1/1e9}') GB) -> $2"
+    $(command -v caffeinate >/dev/null && echo caffeinate -i) gcloud storage cp "$1" "$2"
+  }
+  put_image() {  # skipped if this very file (path, size, time) was uploaded before and the copy is still there
+    local size note=$HERE/runs/$r_id.uploaded id
+    size=$(wc -c < "$1" | tr -d ' '); id="$1 $size $(date -u -r "$1" +%FT%TZ) $2"
+    if [[ -f $note && $(< "$note") == "$id" && $( { gcloud storage ls -l "$2" 2>/dev/null || true; } | awk 'NR==1{print $1}') == "$size" ]]; then
+      echo "already uploaded: $2"; return 0
+    fi
+    rm -f "$note"; put "$1" "$2" && echo "$id" > "$note"
+  }
+  if [[ $r_up == 1 ]]; then
+    { is_link "$src_markers" || put "$src_markers" "$r_markers"; } && { is_link "$src" || put_image "$src" "$url"; } ||
+      { echo "not launched: upload failed for $src (the same command tries again; partial uploads are normally continued)"; exit 1; }
+  fi
   "$0" plan "$conf" || { echo "not launched: plan failed for $url"; exit 1; }
   "$0" launch "$conf" || { echo "launch failed for $url; check for leftovers with: $0 ls"; exit 1; }
   echo "results will be in $r_out/$r_id/results/ ; check with: $0 status $r_id ; everything live: $0 ls"
@@ -133,7 +172,7 @@ DISK_TYPE=pd-balanced; HEADROOM_PCT=40; DISK_GB=   # P201 used image + 21%
 MACHINE=n2-standard-32,n2-highmem-32; SPOT=1; MAX_SPOT_BOOTS=3
 PARAMS=$HERE/params_registered.yml; MARKERS_URL=
 UPLOAD="quantification segmentation qc"       # add probability-maps to keep those too
-NF_PROFILE=; DELETE_DISK_ON_SUCCESS=0; FETCH_STREAMS=16; BATCH=
+NF_PROFILE=; DELETE_DISK_ON_SUCCESS=0; FETCH_STREAMS=16; BATCH=; UPLOADED=0
 source "$conf"
 : "${RUN_ID:?}" "${BUCKET:?}" "${SAMPLE:?}" "${IMAGE_URL:?}" "${MARKERS_URL:?}"
 BUCKET=${BUCKET%/}
@@ -172,8 +211,8 @@ launch)
   gcloud storage cp -q "$HERE/nextflow.config" "$BUCKET/bundle/nextflow.config"
   gcloud storage cp -q "$PARAMS" "$BUCKET/bundle/params.yml"
   # run description for the dashboard (no secrets in it)
-  printf 'RUN_ID=%s\nSAMPLE=%s\nBATCH=%s\nIMAGE_URL=%s\nMACHINE=%s\nSPOT=%s\nPARAMS=%s\nLAUNCHED=%s\n' \
-    "$RUN_ID" "$SAMPLE" "$BATCH" "$IMAGE_URL" "$MACHINE" "$SPOT" "$(basename "$PARAMS")" "$(date -u +%FT%TZ)" |
+  printf 'RUN_ID=%s\nSAMPLE=%s\nBATCH=%s\nIMAGE_URL=%s\nMACHINE=%s\nSPOT=%s\nPARAMS=%s\nLAUNCHED=%s\nUPLOADED=%s\n' \
+    "$RUN_ID" "$SAMPLE" "$BATCH" "$IMAGE_URL" "$MACHINE" "$SPOT" "$(basename "$PARAMS")" "$(date -u +%FT%TZ)" "$UPLOADED" |
     gcloud storage cp -q - "$BUCKET/bundle/run.conf"
   cfg=$(mktemp)
   cat > "$cfg" <<CFG
@@ -190,6 +229,7 @@ MAX_SPOT_BOOTS=$MAX_SPOT_BOOTS
 GROUP=$GROUP
 MACHINES="${MACHINES[*]}"
 DELETE_DISK_ON_SUCCESS=$DELETE_DISK_ON_SUCCESS
+UPLOADED=$UPLOADED
 CFG
   if ! $G compute disks describe "$DISK" --zone "$ZONE" >/dev/null 2>&1; then
     gb=$(disk_gb); echo "creating disk $DISK: ${gb} GB $DISK_TYPE"
@@ -222,6 +262,7 @@ status)
 teardown)
   $G compute instance-groups managed delete "$GROUP" --zone "$ZONE" 2>/dev/null || true
   for t in $($G compute instance-templates list --filter "name~^$N-(od-)?tpl[0-9]*\$" --format 'value(name)'); do $G compute instance-templates delete "$t" 2>/dev/null || true; done
+  [[ $opt == --disk && $UPLOADED == 1 ]] && { gcloud storage rm -r -q "$BUCKET/input" 2>/dev/null || true; }
   [[ $opt == --disk ]] && $G compute disks delete "$DISK" --zone "$ZONE"
   echo "remaining:"; $G compute disks list --filter "name=$DISK" --format 'table(name,sizeGb,users.basename())'
   ;;

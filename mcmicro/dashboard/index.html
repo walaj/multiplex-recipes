@@ -381,6 +381,7 @@ function recipes() {
   const vars = `S=${c.SAMPLE}\nD=~/mcmicro_results/$S\nIMG=/path/to/$S.ome.tif`;
   const get = /^gs:/.test(c.IMAGE_URL) ? `gcloud storage cp "${c.IMAGE_URL}" "$IMG"` : `curl -L -C - -o "$IMG" "${c.IMAGE_URL}"`;
   const have = r && r.stage !== "launched" && r.stage !== "fetch" && (r.heartbeat || {}).have, imgSize = have ? ` (${gb(have)})` : "";
+  const own = c.UPLOADED === "1";      // uploaded from someone's computer, and deleted from the bucket after the run
   const cmd = t => `<div class="cmd"><button type="button">Copy</button><pre>${esc(t)}</pre></div>`;
   const sec = (id, title, sub, body) => {
     const was = document.getElementById(id);
@@ -391,7 +392,7 @@ function recipes() {
     sec("n-files", "1. Get the files ready", "both tools use this; do it first", `
       <p>Both tools run on your own computer and need the registered image. Set <code>IMG</code> to your copy of it, and run the
       later commands in the same terminal window so these names stay set.</p>` + cmd(vars) + `
-      <p>No copy yet? Download it${imgSize}:</p>` + cmd(get) + `
+      ` + (own ? `<p>This image was uploaded from a computer: use the original file there.</p>` : `<p>No copy yet? Download it${imgSize}:</p>` + cmd(get)) + `
       <p>Fetch the cell table and lay the files out the way CyLinter expects. The image is linked, not copied.</p>` +
       cmd(`mkdir -p $D/in/$S/registration $D/in/$S/quantification
 ln -sf "$IMG" $D/in/$S/registration/$S.ome.tif

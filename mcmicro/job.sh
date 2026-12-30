@@ -286,6 +286,9 @@ phase done; heartbeat
 event DONE "$(ls quantification/*.csv | wc -l) quantification table(s)"
 
 # ---- teardown ------------------------------------------------------------------
+if [[ ${UPLOADED:-0} == 1 ]]; then   # the launcher's copy of a local image; the original is on the user's computer
+  gcloud storage rm -r -q "$BUCKET/input" && event INPUT_DELETED
+fi
 kill "$SAMPLER" 2>/dev/null; sleep 1   # it holds metrics.tsv open, which keeps the disk busy
 sync; cd /; umount "$MNT"
 if [[ ${DELETE_DISK_ON_SUCCESS:-0} == 1 ]]; then
