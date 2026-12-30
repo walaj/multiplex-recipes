@@ -412,9 +412,13 @@ EOF`)) +
       <p>CyLinter drops cells spoiled by folds, debris, bubbles, blur, bad segmentation or tissue lost between cycles.
       These commands use the lab's version, <a href="https://github.com/walaj/cylinter" target="_blank" rel="noopener">walaj/cylinter</a>,
       which reads MCMICRO folders and runs in the browser.</p>
-      <p>Install once (Python 3.11 to 3.13):</p>` + cmd(`git clone https://github.com/walaj/cylinter ~/git/cylinter
+      <p>Install once. CyLinter does not run on Python 3.14 yet, so this uses <a href="https://docs.astral.sh/uv/" target="_blank" rel="noopener">uv</a>
+      to give it its own Python 3.12, whichever Python you have. The first line installs uv if it is missing. Running this again is safe: it rebuilds <code>.venv</code>.</p>` +
+      cmd(`command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; }
+[ -d ~/git/cylinter ] || git clone https://github.com/walaj/cylinter ~/git/cylinter
 cd ~/git/cylinter
-python3.12 -m venv .venv && .venv/bin/pip install -e .`) + `
+uv venv --clear --python 3.12 .venv
+uv pip install --python .venv/bin/python -e .`) + `
       <p>Make a config from the lab's whole-slide example, then start. The port is set because CyLinter's default, 8765, is this dashboard's.</p>` +
       cmd(`sed -e "s#^inDir:.*#inDir: $D/in#" -e "s#^outDir:.*#outDir: $D/cylinter#" \\
   -e "s/LSP30858_P201/$S/g" -e "s/unmicst_cellRing/unmicst_${obj}/" \\
