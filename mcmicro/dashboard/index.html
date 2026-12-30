@@ -98,7 +98,7 @@
 </main>
 <script>
 const STAGES = [
-  ["launched", "Launched"], ["fetch", "Fetch"], ["UnMICST", "UnMICST"], ["S3segmenter", "S3segmenter"],
+  ["launched", "Launched"], ["fetch", "Download image"], ["UnMICST", "UnMICST"], ["S3segmenter", "S3segmenter"],
   ["MCquant", "MCquant"], ["upload", "Upload"], ["done", "Done"]];
 const STAGE_ORDER = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
 const HEALTH = {
@@ -117,6 +117,21 @@ function dur(s) {
 }
 const ago = iso => iso ? dur((Date.now() - Date.parse(iso)) / 1000) + " ago" : "–";
 const gb = b => b == null ? "–" : (b / 1e9).toFixed(b > 1e11 ? 0 : 1) + " GB";
+
+const usd = x => x == null ? "–" : "$" + x.toFixed(2);
+function costCell(r) {
+  const c = r.cost;
+  if (!c) return "–";
+  if (c.unpriced) return `–<div class="sub">no price for ${esc(c.unpriced)}</div><div class="sub">disk ${usd(c.disk)}</div>`;
+  return `<b>${usd(c.total)}</b><div class="sub">VM ${usd(c.vm)}</div><div class="sub">disk ${usd(c.disk)}</div>` +
+    (c.per_h ? `<div class="sub">now ${usd(c.per_h)}/h</div>` : "");
+}
+function costSum(runs) {   // all runs in the selected batch, whatever stage is picked
+  const cs = runs.map(r => r.cost).filter(c => c && !c.unpriced), sum = k => cs.reduce((a, c) => a + c[k], 0);
+  if (!cs.length) return "";
+  return `<span class="meta">Estimated cost: <b>${usd(sum("total"))}</b> = VM ${usd(sum("vm"))} + disk ${usd(sum("disk"))}` +
+    ` · now ${usd(sum("per_h"))}/h` + (cs.length < runs.length ? ` · ${runs.length - cs.length} run(s) not priced` : "") + `</span>`;
+}
 
 // where a run sits on the track: index of its current node
 function position(r) {
@@ -170,7 +185,7 @@ function nowText(r) {
     case "failed": return `<span style="color:var(--fail)">${esc(r.failure || "failed")}</span>`;
     case "launched": return r.vm ? `VM ${esc(r.vm.status.toLowerCase())}, booting` : "waiting for a VM";
     case "fetch": return r.fetch_pct != null
-      ? `${gb(hb.have)} of ${gb(hb.want)} (${r.fetch_pct.toFixed(0)}%)` : "downloading image";
+      ? `image: ${gb(hb.have)} of ${gb(hb.want)} downloaded (${r.fetch_pct.toFixed(0)}%)` : "downloading image to the VM";
     case "pipeline": return `${esc(r.step || "between steps")} · ${r.steps_done ?? "?"} step${r.steps_done === 1 ? "" : "s"} done` +
       (hb.mem_used_gb != null ? ` · ${hb.mem_used_gb} GB RAM in use` : "");
     case "upload": return "uploading results";
@@ -199,7 +214,7 @@ function render() {
       batches.map(b => `<option ${b === batch ? "selected" : ""}>${esc(b)}</option>`).join("") + `</select>` : "") +
     `<span class="chip ${filter ? "" : "on"}" data-k="">All <b>${runs.length}</b></span>` +
     keys.filter(k => counts[k]).map(k =>
-      `<span class="chip ${filter === k ? "on" : ""}" data-k="${k}">${label(k)} <b>${counts[k]}</b></span>`).join("");
+      `<span class="chip ${filter === k ? "on" : ""}" data-k="${k}">${label(k)} <b>${counts[k]}</b></span>`).join("") + costSum(runs);
   const sel = document.getElementById("batchSel");
   if (sel) sel.onchange = () => { batch = sel.value; history.replaceState(null, "", batch ? "?batch=" + encodeURIComponent(batch) : location.pathname); render(); };
   document.querySelectorAll(".chip").forEach(c => c.onclick = () => { filter = c.dataset.k || null; render(); });
@@ -217,7 +232,7 @@ function render() {
     document.getElementById("board").innerHTML = `<div class="empty">No runs ${batch ? "in batch " + esc(batch) : "under this prefix"} yet.</div>`;
   } else {
     document.getElementById("board").innerHTML = `<table><thead><tr>
-      <th>Run</th><th>Progress</th><th>Now</th><th>Status</th><th class="num">Elapsed</th><th>VM</th></tr></thead><tbody>` +
+      <th>Run</th><th>Progress</th><th>Now</th><th>Status</th><th class="num">Elapsed</th><th class="num" title="Estimate from list prices, not a bill. VM = CPU + memory; disk = data + boot disk.">Est. cost</th><th>VM</th></tr></thead><tbody>` +
       runs.map(r => {
         const h = HEALTH[r.health] || [r.health.replace("vm_", "VM "), "h-warn"];
         const c = r.conf || {};
@@ -230,6 +245,7 @@ function render() {
           <td>${nowText(r)}</td>
           <td><span class="pill ${h[1]}">${esc(h[0])}</span>${r.disk && r.stage === "failed" ? `<div class="sub">disk kept: ${r.disk.size_gb} GB</div>` : ""}</td>
           <td class="num">${dur(r.elapsed_s)}${boots}</td>
+          <td class="num">${costCell(r)}</td>
           <td>${vm}</td></tr>` + (open.has(r.id) ? details(r) : "");
       }).join("") + `</tbody></table>`;
     document.querySelectorAll("tr.run").forEach(tr => tr.onclick = () => {
@@ -249,7 +265,7 @@ function details(r) {
     ["results", `<a href="${console}" target="_blank" rel="noopener">${esc(state.out + "/" + r.id)}/</a>`],
   ];
   const ev = (r.events || []).map(e => `${e.time.replace("T", " ").slice(0, 19)}  ${e.name.padEnd(15)} ${e.model.padEnd(8)} ${e.text}`).join("\n");
-  return `<tr class="details"><td colspan="6"><div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>
+  return `<tr class="details"><td colspan="7"><div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>
     <pre>${esc(ev) || "no events yet"}</pre></td></tr>`;
 }
 

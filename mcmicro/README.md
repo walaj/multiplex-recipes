@@ -34,11 +34,16 @@ the disk. Nothing has to stay running on your side.
 ./dashboard/serve.py --batch urls       # only one batch (or pick it in the page)
 ```
 
-The page shows one row per run, with where it is in Launched -> Fetch -> UnMICST ->
+The page shows one row per run, with where it is in Launched -> Download image -> UnMICST ->
 S3segmenter -> MCquant -> Upload -> Done. It also shows download progress, the
 running container and RAM in use, elapsed time, boots and preemptions, and failures
 with the reason. A table at the bottom lists every live mcmicro VM and disk (what
 you are paying for). Click a row to see its last events and a link to the results.
+
+**Est. cost** is the running total per run, split into VM (CPU and memory, which are
+billed together for as long as the VM exists) and disk (data and boot disk). It is
+list price times time, not a bill: it leaves out bucket storage and network traffic.
+Prices are at the top of `serve.py`; a machine type not listed there shows no price.
 
 `serve.py` uses only the Python standard library and your `gcloud` login. Every
 30 s it reads the run folders in the bucket (`bundle/run.conf`, `events/`,

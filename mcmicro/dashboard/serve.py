@@ -26,6 +26,14 @@ PIPELINE = [           # container image substring -> step label, in pipeline or
     ("s3seg", "S3segmenter"), ("quantification", "MCquant"), ("mcquant", "MCquant"), ("scimap", "SCIMAP"),
 ]
 
+# List prices, us-central1, USD, read 2026-12-30; edit here when they change or for another machine type.
+# VM: gcloud-compute.com (third party); disk and external IP: cloud.google.com. Spot prices move.
+VM_PER_H = {"n2-highmem-32": {"SPOT": 1.2575, "ONDEMAND": 2.0962}}   # vCPU + memory
+IP_PER_H = {"SPOT": 0.0025, "ONDEMAND": 0.005}
+DISK_PER_GB_H = 0.000136986                                          # pd-balanced
+BOOT_DISK_GB = 50
+BOOT_LAG = dt.timedelta(seconds=60)    # VM start -> BOOT event, when the VM itself is gone
+
 
 def now():
     return dt.datetime.now(dt.timezone.utc)
@@ -148,17 +156,19 @@ class Collector:
                     line = self.text(o).strip().split(None, 5)  # time vm machine model NAME text
                     r["events"].append({"time": parse_t(m.group(1)).isoformat(), "name": m.group(2),
                                         "vm": line[1] if len(line) > 1 else "",
+                                        "machine": line[2] if len(line) > 2 else "",
                                         "model": line[3] if len(line) > 3 else "",
                                         "text": line[5] if len(line) > 5 else ""})
         vms = self.cloud.aggregated("instances", "name,status,labels,machineType,zone,"
                                     "scheduling/provisioningModel,creationTimestamp")
         disks = self.cloud.aggregated("disks", "name,sizeGb,labels,users,zone,creationTimestamp")
+        stops = self.preemptions()
         out = []
         for rid, r in runs.items():
             if self.batch and r["conf"].get("BATCH") != self.batch:
                 continue
             out.append(derive(r, [v for v in vms if v.get("labels", {}).get("mcmicro-run") == rid],
-                              [d for d in disks if d["name"] == f"mcmicro-{rid}-data"]))
+                              [d for d in disks if d["name"] == f"mcmicro-{rid}-data"], stops))
         known = {r["id"] for r in runs.values()}
         res = {
             "vms": [{"name": v["name"], "status": v["status"], "run": v.get("labels", {}).get("mcmicro-run"),
@@ -169,12 +179,26 @@ class Collector:
                        "run": d.get("labels", {}).get("mcmicro-run"),
                        "attached": bool(d.get("users")), "since": d.get("creationTimestamp")} for d in disks],
         }
+        vm_run = {v["name"]: v["run"] for v in res["vms"]}
+        for d in res["disks"]:      # a boot disk has its VM's name and no label
+            d["run"] = d["run"] or vm_run.get(d["name"])
         for x in res["vms"] + res["disks"]:
             x["orphan"] = x["run"] not in known
         out.sort(key=lambda r: r["launched"] or "", reverse=True)
         batches = sorted({r["conf"].get("BATCH") for r in runs.values() if r["conf"].get("BATCH")})
         return {"generated": now().isoformat(), "out": self.out, "project": self.cloud.project,
                 "batch": self.batch, "batches": batches, "runs": out, "resources": res, "error": None}
+
+    def preemptions(self):
+        """[(vm name, time)] of recent preemptions; only sharpens the cost estimate, so errors are ignored."""
+        zone = os.environ.get("ZONE", "us-central1-a")
+        url = f"https://compute.googleapis.com/compute/v1/projects/{self.cloud.project}/zones/{zone}/operations"
+        try:
+            j = self.cloud.get(url, {"filter": 'operationType="compute.instances.preempted"',
+                                     "fields": "items(targetLink,insertTime)"})
+            return [(o["targetLink"].rsplit("/", 1)[-1], parse_t(o["insertTime"])) for o in j.get("items", [])]
+        except Exception:
+            return []
 
     def loop(self, interval):
         while True:
@@ -196,7 +220,61 @@ def step_of(containers):
     return (containers or "").split(":")[0].rsplit("/", 1)[-1] or None
 
 
-def derive(r, vms, disks):
+def cost(ev, hb, conf, vm, disk, stops, t_now):
+    """Estimated USD so far: VM time (vCPU + memory + IP) and disks (data + boot)."""
+    # one entry per VM that has existed: [start, name, machine, model]
+    segs = [[parse_t(e["time"]) - BOOT_LAG, e["vm"], e["machine"], e["model"]] for e in ev if e["name"] == "BOOT"]
+    if vm:
+        t = parse_t(vm.get("creationTimestamp")) or t_now
+        live = [t, vm["name"], vm["machineType"].rsplit("/", 1)[-1],
+                "SPOT" if vm.get("scheduling", {}).get("provisioningModel") == "SPOT" else "ONDEMAND"]
+        if segs and segs[-1][0] + BOOT_LAG >= t:
+            segs[-1] = live
+        else:                       # recreated, not booted far enough to report yet
+            segs.append(live)
+    ends = [parse_t(e["time"]) for e in ev if e["name"] in ("DONE", "FAILED")]
+    vm_usd = boot_usd = 0.0
+    unpriced = None
+    for i, (t0, name, machine, model) in enumerate(segs):
+        last = i == len(segs) - 1
+        if last and vm:
+            t1 = t_now
+        else:
+            limit = t_now if last else segs[i + 1][0]
+            seen = [t for t in ends + [t for n, t in stops if n == name] if t0 < t <= limit]
+            if not seen and last:   # gone without a trace: last sign of life
+                t = parse_t((hb or {}).get("time"))
+                seen = [t] if t and t0 < t <= limit else [t0 + BOOT_LAG]
+            t1 = min(seen) if seen else limit
+        h = max(0.0, (t1 - t0).total_seconds() / 3600)
+        price = VM_PER_H.get(machine)
+        if price:
+            vm_usd += h * (price[model] + IP_PER_H[model])
+        else:
+            unpriced = machine
+        boot_usd += h * BOOT_DISK_GB * DISK_PER_GB_H
+    # data disk: from its creation until now, or (deleted) from launch to the last event
+    gb = int(disk.get("sizeGb", 0)) if disk else None
+    t0 = parse_t(disk.get("creationTimestamp")) if disk else parse_t(conf.get("LAUNCHED"))
+    if not t0 and segs:
+        t0 = segs[0][0]
+    t1 = t_now if disk else parse_t(ev[-1]["time"]) if ev else None
+    if gb is None:                  # same sizing rule as mcmicro_spot.sh: image + 40% + 10
+        m = next((re.match(r"([\d.]+)([GT])", e["text"]) for e in ev if e["name"] == "FETCH_DONE"), None)
+        gb = float(m.group(1)) * (1024 if m.group(2) == "T" else 1) * 1.4 + 10 if m else 0
+    data_usd = max(0.0, (t1 - t0).total_seconds() / 3600) * gb * DISK_PER_GB_H if t0 and t1 else 0.0
+    rate = gb * DISK_PER_GB_H if disk else 0.0
+    if vm:
+        _, _, machine, model = segs[-1]
+        rate += BOOT_DISK_GB * DISK_PER_GB_H
+        if machine in VM_PER_H:
+            rate += VM_PER_H[machine][model] + IP_PER_H[model]
+    return {"vm": None if unpriced else vm_usd, "disk": data_usd + boot_usd,
+            "total": None if unpriced else vm_usd + data_usd + boot_usd,
+            "per_h": None if unpriced else rate, "unpriced": unpriced}
+
+
+def derive(r, vms, disks, stops=()):
     """One run -> stage, health and the numbers the page shows."""
     ev = sorted(r["events"], key=lambda e: e["time"])
     names = [e["name"] for e in ev]
@@ -258,6 +336,7 @@ def derive(r, vms, disks):
                "model": vm.get("scheduling", {}).get("provisioningModel", "STANDARD"),
                "machine": vm["machineType"].rsplit("/", 1)[-1]} if vm else None,
         "disk": {"name": disks[0]["name"], "size_gb": int(disks[0].get("sizeGb", 0))} if disks else None,
+        "cost": cost(ev, hb, conf, vm, disks[0] if disks else None, stops, t_now),
         "events": ev[-12:], "has_summary": r["has_summary"],
     }
 

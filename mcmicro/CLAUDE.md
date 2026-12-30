@@ -13,7 +13,8 @@ Read `README.md` first; it is the user-facing how-to and has the measured number
   bytes fetched, finished steps, `docker ps` images, RAM). `dashboard/serve.py` polls the
   GCS JSON API + Compute API with `gcloud auth print-access-token` and serves the page;
   `--dump` prints one snapshot, `--snapshot f.json` serves a saved one. Tested on a fake
-  bucket covering every stage plus headless Chrome, and one live poll; not yet seen on a real run.
+  bucket covering every stage plus headless Chrome; first real run (LSP30866, 2026-12-30) seen up to the image download.
+  Cost estimate = `cost()` in `serve.py`, list prices at the top of the file; preemption handling tested on made-up events only.
 - **VM image:** family `mcmicro` in project `osteosarc`; first image
   `mcmicro-65d528e-nf25-10-3-20261216`. Pins are at the top of `mcmicro_spot.sh`
   (`NXF_VER`, `MCMICRO_REV`, `EXTRA_CONTAINERS`). `./mcmicro_spot.sh image` rebuilds
