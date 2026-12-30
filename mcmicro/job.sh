@@ -136,7 +136,7 @@ event BOOT "$SIG boot $(wc -l < "$S/boots.log")"
 remote_size() {
   case "$1" in
     gs://*) gcloud storage ls -l "$1" 2>/dev/null | awk 'NR==1{print $1}' ;;
-    http*)  curl -sIL "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", s}' ;;
+    http*)  curl -sIL --retry 5 "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", s}' ;;
   esac
 }
 fetch_one() {  # fetch_one <url> <dest>

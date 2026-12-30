@@ -25,6 +25,7 @@ the disk. Nothing has to stay running on your side.
   (one URL per line; `#` comments allowed). It calls `run` once per line, so
   each slide gets its own VM and disk, all at the same time. Every run is labelled
   with the batch name (the file name, or `--batch NAME`).
+  `prostate.txt` lists the 8 neoadjuvant prostate slides (P201 panel).
 
 ## Watching a batch: the dashboard
 

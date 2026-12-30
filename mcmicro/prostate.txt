@@ -1,0 +1,10 @@
+# Neoadjuvant prostate CyCIF, P201 panel: the 8 registered slides (public, Backblaze).
+# ./mcmicro_spot.sh batch prostate.txt --params params_p201.yml
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30858_P201/registration/LSP30858_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30862_P201/registration/LSP30862_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30866_P201/registration/LSP30866_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30874_P201/registration/LSP30874_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30878_P201/registration/LSP30878_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP30882_P201/registration/LSP30882_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP32819_P201/registration/LSP32819_P201.ome.tif
+https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/LSP32823_P201/registration/LSP32823_P201.ome.tif

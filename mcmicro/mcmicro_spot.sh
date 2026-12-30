@@ -76,7 +76,7 @@ if [[ $cmd == batch ]]; then
     n=$((n + 1)); echo "== [$n] $u"
     "$0" run "$u" --batch "$label" "$@" < /dev/null || { bad=$((bad + 1)); echo "!! run failed for $u"; }
   done < "$list"
-  echo "batch $label: $n launched, $bad failed to launch. Watch: $HERE/dashboard/serve.py   (live resources: $0 ls)"
+  echo "batch $label: $((n - bad)) of $n launched, $bad failed to launch. Watch: $HERE/dashboard/serve.py   (live resources: $0 ls)"
   exit $(( bad > 0 ))
 fi
 
@@ -117,7 +117,8 @@ DELETE_DISK_ON_SUCCESS=$r_del
 BATCH=$r_batch
 CONF
   echo "config: $conf"
-  "$0" plan "$conf" && "$0" launch "$conf"
+  "$0" plan "$conf" || { echo "not launched: plan failed for $url"; exit 1; }
+  "$0" launch "$conf" || { echo "launch failed for $url; check for leftovers with: $0 ls"; exit 1; }
   echo "results will be in $r_out/$r_id/results/ ; check with: $0 status $r_id ; everything live: $0 ls"
   exit 0
 fi
@@ -136,10 +137,11 @@ BUCKET=${BUCKET%/}
 N=mcmicro-$RUN_ID; DISK=${DISK:-$N-data}; GROUP=$N; TPL=$N-tpl; OD_TPL=$N-od-tpl
 PROJECT=$(gcloud config get-value project 2>/dev/null)
 
-url_size() {
+url_size() {  # bytes, or 0 if the object cannot be read (a 404 page has a content-length too, so check the status)
   case $1 in
-    gs://*) gcloud storage ls -l "$1" | awk 'NR==1{print $1}' ;;
-    http*)  curl -sIL "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", s}' ;;
+    gs://*) { gcloud storage ls -l "$1" || true; } | awk 'NR==1{s=$1} END{printf "%.0f\n", s}' ;;
+    http*)  { curl -sIL --retry 5 "$1" || true; } | tr -d '\r' |
+              awk '/^HTTP\//{ok=($2==200); s=0} tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", ok?s:0}' ;;
   esac
 }
 disk_gb() {  # image + headroom for probability maps, masks and the work dir; gcloud "GB" = GiB
