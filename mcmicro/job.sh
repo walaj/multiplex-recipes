@@ -159,8 +159,23 @@ event BOOT "$SIG boot $(wc -l < "$S/boots.log")"
 remote_size() {
   case "$1" in
     gs://*) gcloud storage ls -l "$1" 2>/dev/null | awk 'NR==1{print $1}' ;;
-    http*)  curl -sIL --retry 5 "$1" | tr -d '\r' | awk 'tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", s}' ;;
+    http*)  curl -sIL --retry 5 "$1" | tr -d '\r' |   # an error page has a content-length too, so check the status
+              awk '/^HTTP\//{ok=($2==200); s=0} tolower($1)=="content-length:"{s=$2} END{printf "%.0f\n", ok?s:0}' ;;
   esac
+}
+fetch() {  # fetch_one, but keep trying while the server is busy (Backblaze answers 429 when an account downloads too much at once)
+  local url=$1 dest=$2 tries=0 have last=0 code wait
+  until fetch_one "$url" "$dest"; do
+    shutting_down && return 1
+    code=$(curl -s -o /dev/null -w '%{http_code}' -r 0-0 "$url")
+    [[ $url == gs://* || $code =~ ^(400|401|403|404|410)$ ]] && { log "not retrying: HTTP $code"; return 1; }
+    have=$(du -sB1 "$dest.part" 2>/dev/null | cut -f1); have=${have:-0}
+    (( have > last + 1000000000 )) && tries=0; last=$have      # it got further: start counting again
+    (( ++tries > 10 )) && return 1                             # about an hour without progress
+    wait=$(( 30 * 2 ** (tries - 1) )); (( wait > 600 )) && wait=600
+    wait=$(( wait + RANDOM % 30 )); event FETCH_WAIT "server answered HTTP $code; trying again in $wait s"
+    sleep $(( wait / ${FETCH_WAIT_DIV:-1} ))
+  done
 }
 fetch_one() {  # fetch_one <url> <dest>
   local url=$1 dest=$2 want have t0 rc
@@ -182,8 +197,8 @@ fetch_one() {  # fetch_one <url> <dest>
   echo -e "$(basename "$dest")\t$want\t$dt" >> "$S/fetch_times.tsv"
 }
 if [[ ! -f $S/.fetch_done ]]; then
-  fetch_one "$IMAGE_URL" "$S/registration/$(basename "$IMAGE_URL")" || fatal "cannot fetch $IMAGE_URL"
-  fetch_one "$MARKERS_URL" "$S/markers.csv" || fatal "cannot fetch markers $MARKERS_URL"
+  fetch "$IMAGE_URL" "$S/registration/$(basename "$IMAGE_URL")" || fatal "cannot fetch $IMAGE_URL"
+  fetch "$MARKERS_URL" "$S/markers.csv" || fatal "cannot fetch markers $MARKERS_URL"
   gcloud storage cp -q "$BUCKET/bundle/params.yml" "$S/params.yml" || fatal "cannot fetch params.yml"
   touch "$S/.fetch_done"; event FETCH_DONE "$(du -sh "$S/registration" | cut -f1)"
 fi

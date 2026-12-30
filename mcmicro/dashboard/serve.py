@@ -72,7 +72,7 @@ class Cloud:
             self._tok, self._tok_t = r.stdout.strip(), time.time()
         return self._tok
 
-    def get(self, url, params=None, raw=False):
+    def get(self, url, params=None, raw=False, retry=True):
         if params:
             url += "?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self.token()})
@@ -80,6 +80,9 @@ class Cloud:
             with urllib.request.urlopen(req, timeout=30) as r:
                 body = r.read()
         except urllib.error.HTTPError as e:
+            if e.code == 401 and retry:     # gcloud may hand out a token that has only minutes left
+                self._tok = None
+                return self.get(url, None, raw, retry=False)
             msg = e.read().decode(errors="replace")
             try:
                 msg = json.loads(msg)["error"]["message"]
