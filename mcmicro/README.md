@@ -39,6 +39,48 @@ the disk. Nothing has to stay running on your side.
   `gs://` and local images are not limited.
   `prostate.txt` lists the 8 neoadjuvant prostate slides (P201 panel).
 
+## On your own Mac instead: `--mac`
+
+```
+./mcmicro_mac.sh setup          # once; needs uv, Nextflow and Docker Desktop. Downloads about 1.2 GB of model weights
+./mcmicro_spot.sh run /path/<slide>/registration/<slide>.ome.tif --mac
+./mcmicro_mac.sh status <slide>
+```
+
+Runs everything on this computer (Apple silicon only) with the same MCMICRO revision as the
+VMs, at no cost. Cellpose on the Apple GPU takes the place of UnMICST and S3segmenter, so cell
+counts and outlines differ from the published runs: **do not mix the two in one study.**
+Plan about 50 minutes per gigapixel for segmentation, then quantification.
+
+- The image must be on this computer or an attached drive. It is only read; results go to
+  `~/data/mcmicro_mac/<slide>/` (`--out DIR` or `MCMICRO_MAC_OUT` changes that).
+- Three masks, named as in the published runs: `nucleiRing` (nucleus), `cellRing` (nucleus
+  expanded by 2 um) and `cytoRing` (cell minus nucleus), with one table each.
+  `<slide>--mccellpose_compartments.csv` joins them: `CD45_nucleus`, `CD45_ring`, `CD45_cell`.
+  Use `_ring` for cytoplasmic and membrane markers. The ring is not the membrane itself, and it
+  picks up some signal from neighbours. A cell enclosed by others may have no ring: its `_ring`
+  values are empty, and it is missing from the `cytoRing` table.
+- Options (DNA channel, nucleus diameter, ring width): copy `params_mac.yml`, edit it, and pass
+  it with `--params`. `params_p201.yml` is for UnMICST and does not apply here.
+- `markers.csv` must have one name per channel. `--pad-markers` calls missing ones `channel_N`.
+- `batch list.txt --mac` runs slides one after the other. Run one slide at a time: there is one GPU.
+- If it stops, repeat the command: finished steps are skipped, but segmentation itself starts over.
+- "cannot read" for an image that exists: macOS is asking for permission. Look for the prompt, or see
+  System Settings > Privacy & Security > Files & Folders > Removable Volumes.
+- The dashboard shows cloud runs only.
+- **Check bright structures.** Where saturated or autofluorescent material fills the DNA channel, Cellpose can outline
+  the dark holes in it as nuclei. These cells have less DNA signal in the nucleus than in the ring
+  (`<DNA>_nucleus < <DNA>_ring`): 0.6% of cells on the slide below, nearly all in a few spots. They are not removed.
+
+Measured on a Mac Studio (M3 Ultra, 256 GB), 1.9-gigapixel CyCIF slide, 36 channels, image on an external drive
+(2026-12-30). Segmentation was started by hand with the same Cellpose settings, the rest with `--mac`:
+
+| step | wall | peak memory |
+|---|---|---|
+| Cellpose, GPU (226,757 cells) | 1 h 29 min | about 2 GB in use when checked |
+| ring mask | under 1 min | |
+| MCquant 1.6.0 (3 masks), Docker | 29 min | 30 GB |
+
 ## Watching a batch: the dashboard
 
 ```
@@ -108,6 +150,7 @@ and Minerva Story (a shareable view of the slide), with the commands filled in f
 
 - `mcmicro_spot.sh` — launcher. `runs/<run-id>.conf` is written by `run`.
 - `dashboard/serve.py`, `dashboard/index.html` — the batch dashboard.
+- `mcmicro_mac.sh` — runs MCMICRO on a Mac (`--mac`); `params_mac.yml` has its options, `mac/` its helper scripts.
 - `job.sh` — runs on the VM as its startup script (fetched from the bucket each boot).
 - `build_image.sh` — startup script of the image-builder VM.
 - `nextflow.config` — trace/report settings passed to Nextflow with `-c`.

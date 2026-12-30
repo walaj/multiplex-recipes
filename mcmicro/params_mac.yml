@@ -1,0 +1,18 @@
+# Default for `mcmicro_spot.sh run --mac`: Cellpose on the Apple GPU instead of UnMICST + S3segmenter.
+# To change options, copy this file and pass it with --params.
+workflow:
+  start-at: segmentation
+  stop-at: quantification
+  segmentation: mccellpose
+  segmentation-channel: 1        # the DNA channel to segment, counted from 1
+options:
+  # Microns. --expand-size is the width of the ring around the nucleus; 2 um = the 6 px of
+  # params_p201.yml at 0.325 um/px. If the image has no pixel size, add e.g. --pixel-size 0.325
+  mccellpose: --diameter 10 --expand-size 2
+  mcquant: --masks nucleiRing.ome.tif cellRing.ome.tif cytoRing.ome.tif
+modules:
+  segmentation:
+    - name: mccellpose
+      # Mask names of the published LSP runs. Keep --jobs 1: with 2, two threads share one Metal
+      # queue and the Apple GPU driver crashes now and then.
+      cmd: mccellpose --use-gpu --jobs 1 --output-cell cellRing.ome.tif --output-nucleus nucleiRing.ome.tif

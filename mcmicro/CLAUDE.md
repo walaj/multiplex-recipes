@@ -41,6 +41,15 @@ Read `README.md` first; it is the user-facing how-to and has the measured number
   was uploaded. Tested with tiny files and real uploads, VMs faked; not yet with a real run.
 - **Backblaze limit (2026-12-30):** 7 slides at 16 streams each got HTTP 429 for the whole account; 5 runs failed. Now
   `job.sh` retries (`fetch`), and `batch` holds slides back (`b2_downloads`, `--max-downloads`, default 2).
+- **Mac runs (2026-12-30):** `run|batch --mac` hands over to `mcmicro_mac.sh`; `MCMICRO_REV` is read from `mcmicro_spot.sh`.
+  mccellpose runs natively because `mac/mac.config` gives it a null container (containers cannot use the Apple GPU).
+  Segmentation, `mac/make_ring.py`, quantification and `mac/merge_compartments.py` are separate steps; `run/.segmented` and
+  `run/.quantified` mark finished ones. Keep `--jobs 1`: `--jobs 2` crashed the GPU driver once (segfault in AGXMetal, two
+  threads on one Metal queue). MCMICRO is kept in `~/.cache/mcmicro_mac/<rev>`, since an old copy in `~/.nextflow` lacks the revision.
+  Tested end to end on exemplar-001 (1 min 45 s, M3 Ultra), with reruns, corrected markers, a batch and bad inputs;
+  then ring mask, quantification and merge on a 1.9-gigapixel slide, and `setup` as a clean install.
+  Do not add a Docker mount for the image: Nextflow follows the link in `registration/` and mounts its folder itself
+  (a second one fails with "Duplicate mount point", but only when image and results share no parent folder).
 - **Not tested in the cloud:** the switch to on-demand after 3 stalled spot boots;
   skipping a finished step after a preemption (works locally); a GPU.
 - **Known gaps:** no maximum-hours cutoff for a hung run; results go to GCS only

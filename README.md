@@ -6,7 +6,7 @@ says how to run it and what was measured when it was last run.
 
 | Folder | What is in it | State |
 |---|---|---|
-| [`mcmicro/`](mcmicro/) | Run [MCMICRO](https://mcmicro.org) on a registered OME-TIFF with one command, on a Google Cloud Spot VM that deletes itself | working, tested on a 299 GB slide |
+| [`mcmicro/`](mcmicro/) | Run [MCMICRO](https://mcmicro.org) on a registered OME-TIFF with one command, on a Google Cloud Spot VM that deletes itself, or on a Mac with Cellpose on its GPU (`--mac`) | working, tested on a 299 GB slide |
 | [`qc/`](qc/) | Quality-control tools (CyLinter and others) | empty |
 | [`tools/`](tools/) | Other tools, one subfolder each | empty |
 | [`notes/`](notes/) | Run reports and measurements worth keeping | |

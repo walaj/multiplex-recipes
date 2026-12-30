@@ -12,6 +12,7 @@
 #                         (default n2-standard-32,n2-highmem-32 = 128, then 256 GB; a 299 GB slide peaked at 107 GB)
 #       --on-demand       no Spot;  --keep-disk  do not delete the data disk on success
 #       --id NAME         run id (default: from the file name)
+#       --mac             run on this Mac instead, with Cellpose on the Apple GPU (no cloud; see mcmicro_mac.sh for its options)
 #       --batch NAME      group label shown by the dashboard (dashboard/serve.py)
 #   mcmicro_spot.sh batch <list.txt> [options]  `run` once per line (link or file; blank lines and # comments skipped);
 #                                               same options as run (not --id); batch label = file name
@@ -33,8 +34,14 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cmd=${1:-}; conf=${2:-}; opt=${3:-}
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 G="gcloud --quiet"
+
+if [[ $cmd == run || $cmd == batch ]]; then   # --mac: on this computer instead of a VM (mcmicro_mac.sh)
+  args=(); mac=0
+  for a in "$@"; do if [[ $a == --mac ]]; then mac=1; else args+=("$a"); fi; done
+  if (( mac )); then exec "$HERE/mcmicro_mac.sh" "${args[@]}"; fi
+fi
 
 # ---- pinned software for `image` (change deliberately, then rebuild) -----------
 NXF_VER=${NXF_VER:-25.10.3}
