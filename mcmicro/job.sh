@@ -34,7 +34,25 @@ log "=== $ME ($MACHINE, $MODEL, $ZONE) run=$RUN_ID sample=$SAMPLE group=$MIG boo
 
 # ---- log mirror + event markers in the bucket --------------------------------
 push_log() { gcloud storage cp -q /var/log/mcmicro_job.log "$BUCKET/logs/$ME.log" >/dev/null 2>&1; }
-( while sleep 120; do push_log; done ) &
+steps_done() { find "$S/work" -mindepth 3 -maxdepth 3 -name .exitcode -exec grep -lx 0 {} + 2>/dev/null | wc -l; }
+# Heartbeat for the dashboard: BUCKET/heartbeat.json every 60 s (phase, bytes fetched,
+# finished steps, running containers, memory). The phase is set with `phase`.
+PHASE_FILE=/run/mcmicro-phase
+phase() { echo "$*" > "$PHASE_FILE"; }   # phase <name> [bytes wanted]
+phase boot
+heartbeat() {
+  local ph want have=0 steps=0 ctr= mem dsk
+  read -r ph want < "$PHASE_FILE"; want=${want:-0}
+  [[ -d $S/registration ]] && have=$(du -sB1 "$S/registration" 2>/dev/null | cut -f1)
+  [[ -d $S/work ]] && steps=$(steps_done)
+  ctr=$(docker ps --format '{{.Image}}' 2>/dev/null | paste -sd' ')
+  mem=$(free -m | awk '/^Mem:/{printf "%.1f", $3/1024}')
+  dsk=$(df -B1 --output=used "$MNT" 2>/dev/null | tail -1 | tr -d ' ')
+  printf '{"time":"%s","vm":"%s","machine":"%s","model":"%s","phase":"%s","want":%s,"have":%s,"steps_done":%s,"containers":"%s","mem_used_gb":%s,"disk_used":%s}\n' \
+    "$(date -u +%FT%TZ)" "$ME" "$MACHINE" "$MODEL" "$ph" "$want" "${have:-0}" "$steps" "$ctr" "${mem:-0}" "${dsk:-0}" |
+    gcloud storage cp -q - "$BUCKET/heartbeat.json" >/dev/null 2>&1
+}
+( i=0; while sleep 60; do heartbeat; (( ++i % 2 )) || push_log; done ) &
 event() {  # event <name> [text]
   log "EVENT $1 ${2:-}"
   echo "$(date -u +%FT%TZ) $ME $MACHINE $MODEL $1 ${2:-}" | gcloud storage cp -q - "$BUCKET/events/$(date -u +%Y%m%dT%H%M%SZ).$1" >/dev/null 2>&1
@@ -100,7 +118,6 @@ log "mounted: $(df -h --output=size,used,avail "$MNT" | tail -1)"
 # ---- repeated preemption at the same point -> switch the group to on-demand ----
 # "Same point" = same number of finished pipeline steps (or, while fetching,
 # the same number of GB on disk) as the previous MAX_SPOT_BOOTS spot boots.
-steps_done() { find "$S/work" -mindepth 3 -maxdepth 3 -name .exitcode -exec grep -lx 0 {} + 2>/dev/null | wc -l; }
 if [[ -f $S/.fetch_done ]]; then SIG="run:$(steps_done)"; else SIG="fetch:$(du -s -BG "$S/registration" | cut -f1)"; fi
 if [[ $MODEL == SPOT && -n "$MIG" && -n "${ONDEMAND_TEMPLATE:-}" ]]; then
   same=$(tail -n "$MAX_SPOT_BOOTS" "$S/boots.log" 2>/dev/null | awk -v s="$SIG" '$3=="SPOT" && $4==s' | wc -l)
@@ -127,7 +144,7 @@ fetch_one() {  # fetch_one <url> <dest>
   want=$(remote_size "$url"); [[ -n "$want" && "$want" != 0 ]] || return 2
   have=$(stat -c %s "$dest" 2>/dev/null || echo -1)
   [[ "$have" == "$want" ]] && { log "have $(basename "$dest") ($want bytes)"; return 0; }
-  t0=$(date +%s)
+  t0=$(date +%s); [[ $dest == */registration/* ]] && phase fetch "$want"
   case "$url" in
     gs://*) gcloud storage cp -q "$url" "$dest.part"; rc=$? ;;
     http*)  # parallel ranged download; -c continues a partial file after a preemption
@@ -158,6 +175,7 @@ SAMPLER=$!
 cd "$S" || fatal "no sample dir"
 if [[ ! -f $S/.run_done ]]; then
   n=$(ls nf_trace.*.txt 2>/dev/null | wc -l); [[ -f nf_trace.txt ]] && mv nf_trace.txt "nf_trace.$n.txt"
+  phase run
   log "starting nextflow (finished steps so far: $(steps_done))"
   nextflow run labsyspharm/mcmicro -r "$MCMICRO_REV" --in "$S" --publish_dir_mode link \
     -c "$S/spot.config" -w "$S/work" -resume -ansi-log false ${NF_PROFILE:+-profile "standard,$NF_PROFILE"} \
@@ -170,6 +188,7 @@ if [[ ! -f $S/.run_done ]]; then
 fi
 
 # ---- upload --------------------------------------------------------------------
+phase upload; heartbeat
 for d in $UPLOAD; do
   [[ -d $S/$d ]] || { log "no $d/ to upload"; continue; }
   gcloud storage rsync -r -q "$S/$d" "$BUCKET/results/$d" || fatal "upload of $d failed"
@@ -185,6 +204,7 @@ done
 } > summary.txt
 gcloud storage cp -q summary.txt nf_trace*.txt nf_report.html metrics.tsv boots.log nextflow.out .nextflow.log params.yml markers.csv "$BUCKET/results/run_info/" ||
   fatal "upload of run info failed"
+phase done; heartbeat
 event DONE "$(ls quantification/*.csv | wc -l) quantification table(s)"
 
 # ---- teardown ------------------------------------------------------------------

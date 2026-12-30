@@ -12,7 +12,7 @@ cd multiplex-recipes/mcmicro
 That one `run` command creates a disk sized to the image, starts a Spot VM
 from the pinned image, downloads the slide, runs MCMICRO from segmentation to
 quantification, uploads the results to
-`gs://osteosarc-private/mcmicro-spot/<run-id>/results/`, and deletes the VM and
+`gs://wala-lab-private/mcmicro-spot/<run-id>/results/`, and deletes the VM and
 the disk. Nothing has to stay running on your side.
 
 - `markers.csv` is taken from `<slide>/markers.csv` (the MCMICRO layout); give
@@ -21,7 +21,33 @@ the disk. Nothing has to stay running on your side.
   Without `--params`, MCMICRO defaults are used (`params_registered.yml`).
 - `--out gs://bucket/prefix` (or `MCMICRO_SPOT_OUT`) changes where results go.
 - `--machine`, `--on-demand`, `--keep-disk`, `--id`: see `./mcmicro_spot.sh` with no arguments.
-- Several slides: call `run` once per URL; each gets its own VM and disk.
+- Several slides: `./mcmicro_spot.sh batch urls.txt --params params_p201.yml`
+  (one URL per line; `#` comments allowed). It calls `run` once per line, so
+  each slide gets its own VM and disk, all at the same time. Every run is labelled
+  with the batch name (the file name, or `--batch NAME`).
+
+## Watching a batch: the dashboard
+
+```
+./dashboard/serve.py                    # open http://localhost:8765
+./dashboard/serve.py --batch urls       # only one batch (or pick it in the page)
+```
+
+The page shows one row per run, with where it is in Launched -> Fetch -> UnMICST ->
+S3segmenter -> MCquant -> Upload -> Done. It also shows download progress, the
+running container and RAM in use, elapsed time, boots and preemptions, and failures
+with the reason. A table at the bottom lists every live mcmicro VM and disk (what
+you are paying for). Click a row to see its last events and a link to the results.
+
+`serve.py` uses only the Python standard library and your `gcloud` login. Every
+30 s it reads the run folders in the bucket (`bundle/run.conf`, `events/`,
+`heartbeat.json`) and the VM and disk lists from Compute Engine. All of these
+calls are read-only. It listens on 127.0.0.1 only, so to watch from a laptop
+while it runs on a VM, use `gcloud compute ssh <vm> -- -L 8765:localhost:8765`.
+`job.sh` writes `heartbeat.json` every 60 s. Runs started before the heartbeat
+was added show their stage from events alone.
+Status shown: **no VM** = preempted and waiting for the group to recreate it (or
+no Spot capacity); **no heartbeat** = the VM is running but has not reported for 5 min.
 
 Needs: `gcloud` logged in to a project you can start VMs in (the lab uses `osteosarc`), and the image family
 `mcmicro` (exists; rebuild with `./mcmicro_spot.sh image`, about 15 minutes).
@@ -44,6 +70,7 @@ Needs: `gcloud` logged in to a project you can start VMs in (the lab uses `osteo
 ## Files
 
 - `mcmicro_spot.sh` — launcher. `runs/<run-id>.conf` is written by `run`.
+- `dashboard/serve.py`, `dashboard/index.html` — the batch dashboard.
 - `job.sh` — runs on the VM as its startup script (fetched from the bucket each boot).
 - `build_image.sh` — startup script of the image-builder VM.
 - `nextflow.config` — trace/report settings passed to Nextflow with `-c`.

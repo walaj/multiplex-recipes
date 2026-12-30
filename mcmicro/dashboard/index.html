@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcmicro spot runs</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3de;
+    --done: #2f7d4f; --cur: #2f5fb3; --fail: #b3392f; --warn: #a86b00; --idle: #cfcdc6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9a9991; --line: #33322f;
+            --done: #57b07c; --cur: #6f9be6; --fail: #e0685e; --warn: #d9a23a; --idle: #4a4945; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 18px 24px 10px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: baseline; }
+  h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  .meta { color: var(--muted); font-size: 12.5px; }
+  .meta code { font-size: 12px; }
+  main { padding: 0 24px 32px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 14px; }
+  .chip { border: 1px solid var(--line); background: var(--panel); border-radius: 999px; padding: 3px 11px;
+          font-size: 12.5px; cursor: pointer; user-select: none; }
+  .chip b { font-variant-numeric: tabular-nums; }
+  .chip.on { border-color: var(--ink); }
+  select { font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--panel); color: var(--ink); }
+  .err { background: color-mix(in srgb, var(--fail) 12%, var(--panel)); border: 1px solid var(--fail);
+         color: var(--ink); padding: 8px 12px; border-radius: 8px; margin-bottom: 12px; }
+  .progress-all { height: 6px; border-radius: 3px; background: var(--idle); overflow: hidden; display: flex;
+                  margin: 0 0 16px; }
+  .progress-all span { display: block; height: 100%; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line);
+          border-radius: 10px; overflow: hidden; }
+  th { text-align: left; font-weight: 600; font-size: 12px; color: var(--muted); padding: 8px 12px;
+       border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  tr.run { cursor: pointer; }
+  tr.run:hover td { background: color-mix(in srgb, var(--ink) 3%, transparent); }
+  .id { font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  /* stage track */
+  .track { display: flex; align-items: flex-start; min-width: 470px; }
+  .node { flex: 1; text-align: center; position: relative; font-size: 11px; color: var(--muted); }
+  .node::before { content: ""; position: absolute; top: 6px; left: -50%; width: 100%; height: 2px;
+                  background: var(--idle); z-index: 0; }
+  .node:first-child::before { display: none; }
+  .node.done::before, .node.cur::before, .node.fail::before { background: var(--done); }
+  .dot { width: 14px; height: 14px; border-radius: 50%; background: var(--panel); border: 2px solid var(--idle);
+         margin: 0 auto 3px; position: relative; z-index: 1; }
+  .node.done .dot { background: var(--done); border-color: var(--done); }
+  .node.done { color: var(--ink); }
+  .node.cur .dot { border-color: var(--cur); background: var(--cur); animation: pulse 1.6s infinite; }
+  .node.cur { color: var(--cur); font-weight: 600; }
+  .node.cur.paused .dot { animation: none; background: var(--panel); border-color: var(--warn); }
+  .node.cur.paused { color: var(--warn); }
+  .node.fail .dot { background: var(--fail); border-color: var(--fail); }
+  .node.fail { color: var(--fail); font-weight: 600; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--cur) 50%, transparent); }
+                     50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--cur) 0%, transparent); } }
+  .mini { height: 3px; width: 70%; margin: 3px auto 0; background: var(--idle); border-radius: 2px; overflow: hidden; }
+  .mini span { display: block; height: 100%; background: var(--cur); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+          white-space: nowrap; }
+  .h-running { background: color-mix(in srgb, var(--cur) 15%, transparent); color: var(--cur); }
+  .h-ok { background: color-mix(in srgb, var(--done) 15%, transparent); color: var(--done); }
+  .h-failed { background: color-mix(in srgb, var(--fail) 15%, transparent); color: var(--fail); }
+  .h-warn { background: color-mix(in srgb, var(--warn) 17%, transparent); color: var(--warn); }
+  .details td { background: color-mix(in srgb, var(--ink) 2.5%, var(--panel)); font-size: 12.5px; }
+  .details pre { margin: 6px 0 0; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+                 white-space: pre-wrap; color: var(--muted); }
+  .details .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; }
+  .details .kv span:nth-child(odd) { color: var(--muted); }
+  h2 { font-size: 14px; margin: 26px 0 8px; font-weight: 650; }
+  .res td, .res th { font-size: 12.5px; }
+  .empty { color: var(--muted); padding: 28px; text-align: center; background: var(--panel);
+           border: 1px dashed var(--line); border-radius: 10px; }
+  a { color: var(--cur); }
+</style>
+</head>
+<body>
+<header>
+  <h1>mcmicro spot runs</h1>
+  <span class="meta" id="meta">loading…</span>
+</header>
+<main>
+  <div id="err"></div>
+  <div class="bar" id="chips"></div>
+  <div class="progress-all" id="overall" title="share of runs in each stage"></div>
+  <div id="board"></div>
+  <h2>Live cloud resources <span class="sub">(billed while they exist)</span></h2>
+  <div id="res"></div>
+</main>
+<script>
+const STAGES = [
+  ["launched", "Launched"], ["fetch", "Fetch"], ["UnMICST", "UnMICST"], ["S3segmenter", "S3segmenter"],
+  ["MCquant", "MCquant"], ["upload", "Upload"], ["done", "Done"]];
+const STAGE_ORDER = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
+const HEALTH = {
+  running: ["running", "h-running"], ok: ["done", "h-ok"], failed: ["failed", "h-failed"],
+  no_vm: ["no VM: preempted / waiting for capacity", "h-warn"], stale: ["no heartbeat", "h-warn"],
+};
+let state = null, filter = null, batch = new URLSearchParams(location.search).get("batch") || "";
+const open = new Set();
+
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+function dur(s) {
+  if (s == null) return "–";
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return h ? `${h} h ${String(m).padStart(2, "0")} min` : m ? `${m} min` : `${s} s`;
+}
+const ago = iso => iso ? dur((Date.now() - Date.parse(iso)) / 1000) + " ago" : "–";
+const gb = b => b == null ? "–" : (b / 1e9).toFixed(b > 1e11 ? 0 : 1) + " GB";
+
+// where a run sits on the track: index of its current node
+function position(r) {
+  if (r.stage === "pipeline") {
+    if (r.step && r.step in STAGE_ORDER) return STAGE_ORDER[r.step];
+    const n = r.steps_done ?? 0;                         // between containers: guess from finished steps
+    return STAGE_ORDER.UnMICST + Math.min(n, 2);
+  }
+  if (r.stage === "failed") {                              // where it failed = where the last heartbeat was
+    const hb = r.heartbeat || {};
+    if (hb.phase === "upload") return STAGE_ORDER.upload;
+    if (hb.phase === "run") {
+      const s = stepOf(hb.containers);
+      return s in STAGE_ORDER ? STAGE_ORDER[s] : STAGE_ORDER.UnMICST + Math.min(hb.steps_done ?? 0, 2);
+    }
+    if (hb.phase === "fetch" || r.boots) return STAGE_ORDER.fetch;
+    return 0;
+  }
+  return STAGE_ORDER[r.stage] ?? 0;
+}
+function stepOf(c) {
+  c = c || "";
+  if (c.includes("unmicst")) return "UnMICST";
+  if (c.includes("s3seg")) return "S3segmenter";
+  if (c.includes("quantification") || c.includes("mcquant")) return "MCquant";
+  return null;
+}
+function bucketOf(r) {   // grouping for the summary chips
+  if (r.stage === "done" || r.stage === "failed") return r.stage;
+  return STAGES[position(r)][0];
+}
+
+function track(r) {
+  const p = position(r), paused = r.health !== "running";
+  return `<div class="track">` + STAGES.map(([k, label], i) => {
+    let cls = "";
+    if (r.stage === "done") cls = "done";
+    else if (i < p) cls = "done";
+    else if (i === p) cls = r.stage === "failed" ? "fail" : "cur" + (paused ? " paused" : "");
+    let extra = "";
+    if (i === p && r.stage === "fetch" && r.fetch_pct != null)
+      extra = `<div class="mini"><span style="width:${r.fetch_pct.toFixed(1)}%"></span></div>`;
+    return `<div class="node ${cls}"><div class="dot"></div>${label}${extra}</div>`;
+  }).join("") + `</div>`;
+}
+
+function nowText(r) {
+  const hb = r.heartbeat || {};
+  switch (r.stage) {
+    case "done": return `finished ${ago(r.ended)}`;
+    case "failed": return `<span style="color:var(--fail)">${esc(r.failure || "failed")}</span>`;
+    case "launched": return r.vm ? `VM ${esc(r.vm.status.toLowerCase())}, booting` : "waiting for a VM";
+    case "fetch": return r.fetch_pct != null
+      ? `${gb(hb.have)} of ${gb(hb.want)} (${r.fetch_pct.toFixed(0)}%)` : "downloading image";
+    case "pipeline": return `${esc(r.step || "between steps")} · ${r.steps_done ?? "?"} step${r.steps_done === 1 ? "" : "s"} done` +
+      (hb.mem_used_gb != null ? ` · ${hb.mem_used_gb} GB RAM in use` : "");
+    case "upload": return "uploading results";
+  }
+  return "";
+}
+
+function render() {
+  if (!state) return;
+  const s = state;
+  document.getElementById("meta").innerHTML =
+    `<code>${esc(s.out)}</code> · project ${esc(s.project || "?")} · updated ${ago(s.generated)}` +
+    (s.batch ? ` · server filter: batch <b>${esc(s.batch)}</b>` : "");
+  document.getElementById("err").innerHTML = s.error
+    ? `<div class="err"><b>Cannot read the cloud:</b> ${esc(s.error)}${s.generated ? " (showing the last good snapshot)" : ""}</div>` : "";
+
+  let runs = s.runs.filter(r => !batch || (r.conf && r.conf.BATCH) === batch);
+  // summary chips
+  const counts = {};
+  runs.forEach(r => counts[bucketOf(r)] = (counts[bucketOf(r)] || 0) + 1);
+  const keys = STAGES.map(([k]) => k).concat(["failed"]);
+  const label = k => k === "failed" ? "Failed" : STAGES[STAGE_ORDER[k]][1];
+  const batches = s.batches || [];
+  document.getElementById("chips").innerHTML =
+    (batches.length ? `<select id="batchSel"><option value="">all batches</option>` +
+      batches.map(b => `<option ${b === batch ? "selected" : ""}>${esc(b)}</option>`).join("") + `</select>` : "") +
+    `<span class="chip ${filter ? "" : "on"}" data-k="">All <b>${runs.length}</b></span>` +
+    keys.filter(k => counts[k]).map(k =>
+      `<span class="chip ${filter === k ? "on" : ""}" data-k="${k}">${label(k)} <b>${counts[k]}</b></span>`).join("");
+  const sel = document.getElementById("batchSel");
+  if (sel) sel.onchange = () => { batch = sel.value; history.replaceState(null, "", batch ? "?batch=" + encodeURIComponent(batch) : location.pathname); render(); };
+  document.querySelectorAll(".chip").forEach(c => c.onclick = () => { filter = c.dataset.k || null; render(); });
+
+  // overall bar: done green, failed red, in-flight blue scaled by position
+  const n = runs.length || 1, nd = counts.done || 0, nf = counts.failed || 0;
+  document.getElementById("overall").innerHTML =
+    `<span style="width:${100 * nd / n}%;background:var(--done)"></span>` +
+    `<span style="width:${100 * (runs.length - nd - nf) / n}%;background:var(--cur);opacity:.55"></span>` +
+    `<span style="width:${100 * nf / n}%;background:var(--fail)"></span>`;
+
+  if (filter) runs = runs.filter(r => bucketOf(r) === filter);
+  runs.sort((a, b) => (a.stage === "done") - (b.stage === "done") || (b.launched || "").localeCompare(a.launched || ""));
+  if (!runs.length) {
+    document.getElementById("board").innerHTML = `<div class="empty">No runs ${batch ? "in batch " + esc(batch) : "under this prefix"} yet.</div>`;
+  } else {
+    document.getElementById("board").innerHTML = `<table><thead><tr>
+      <th>Run</th><th>Progress</th><th>Now</th><th>Status</th><th class="num">Elapsed</th><th>VM</th></tr></thead><tbody>` +
+      runs.map(r => {
+        const h = HEALTH[r.health] || [r.health.replace("vm_", "VM "), "h-warn"];
+        const c = r.conf || {};
+        const vm = r.vm ? `${esc(r.vm.machine)} <span class="sub">${r.vm.model === "SPOT" ? "spot" : "on-demand"}</span>`
+                        : `<span class="sub">${c.MACHINE ? esc(c.MACHINE) : "–"}</span>`;
+        const boots = r.boots > 1 ? `<div class="sub">${r.boots} boots${r.switched_ondemand ? ", switched to on-demand" : ""}</div>` : "";
+        return `<tr class="run" data-id="${esc(r.id)}">
+          <td><div class="id">${esc(r.id)}</div><div class="sub">${esc(c.BATCH || "")}${c.BATCH && c.PARAMS ? " · " : ""}${esc(c.PARAMS || "")}</div></td>
+          <td>${track(r)}</td>
+          <td>${nowText(r)}</td>
+          <td><span class="pill ${h[1]}">${esc(h[0])}</span>${r.disk && r.stage === "failed" ? `<div class="sub">disk kept: ${r.disk.size_gb} GB</div>` : ""}</td>
+          <td class="num">${dur(r.elapsed_s)}${boots}</td>
+          <td>${vm}</td></tr>` + (open.has(r.id) ? details(r) : "");
+      }).join("") + `</tbody></table>`;
+    document.querySelectorAll("tr.run").forEach(tr => tr.onclick = () => {
+      const id = tr.dataset.id; open.has(id) ? open.delete(id) : open.add(id); render(); });
+  }
+  resources(s.resources || {});
+}
+
+function details(r) {
+  const c = r.conf || {}, hb = r.heartbeat || {};
+  const console = state.out.replace(/^gs:\/\//, "https://console.cloud.google.com/storage/browser/") + "/" + encodeURIComponent(r.id);
+  const kv = [
+    ["image", c.IMAGE_URL ? esc(c.IMAGE_URL) : "–"],
+    ["launched", r.launched ? esc(r.launched.replace("T", " ").slice(0, 19)) + " UTC" : "–"],
+    ["heartbeat", r.heartbeat_age_s != null ? dur(r.heartbeat_age_s) + " ago" + (hb.vm ? ` from ${esc(hb.vm)}` : "") : "none yet"],
+    ["data disk", r.disk ? `${esc(r.disk.name)} (${r.disk.size_gb} GB)` + (hb.disk_used ? `, ${gb(hb.disk_used)} used` : "") : "none"],
+    ["results", `<a href="${console}" target="_blank" rel="noopener">${esc(state.out + "/" + r.id)}/</a>`],
+  ];
+  const ev = (r.events || []).map(e => `${e.time.replace("T", " ").slice(0, 19)}  ${e.name.padEnd(15)} ${e.model.padEnd(8)} ${e.text}`).join("\n");
+  return `<tr class="details"><td colspan="6"><div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>
+    <pre>${esc(ev) || "no events yet"}</pre></td></tr>`;
+}
+
+function resources(res) {
+  const vms = res.vms || [], disks = res.disks || [];
+  if (!vms.length && !disks.length) {
+    document.getElementById("res").innerHTML = `<div class="empty">No mcmicro VMs or disks exist.</div>`;
+    return;
+  }
+  const tag = o => o.orphan ? ` <span class="pill h-warn">not under this prefix</span>` : "";
+  document.getElementById("res").innerHTML = `<table class="res"><thead><tr><th>Kind</th><th>Name</th><th>Run</th><th>Details</th><th>Since</th></tr></thead><tbody>` +
+    vms.map(v => `<tr><td>VM</td><td>${esc(v.name)}${tag(v)}</td><td>${esc(v.run || "–")}</td>
+      <td>${esc(v.machine)} · ${v.model === "SPOT" ? "spot" : "on-demand"} · ${esc(v.status.toLowerCase())}</td><td>${ago(v.since)}</td></tr>`).join("") +
+    disks.map(d => `<tr><td>disk</td><td>${esc(d.name)}${tag(d)}</td><td>${esc(d.run || "–")}</td>
+      <td>${d.size_gb} GB · ${d.attached ? "attached" : "<b>not attached</b>"}</td><td>${ago(d.since)}</td></tr>`).join("") +
+    `</tbody></table>`;
+}
+
+async function poll() {
+  try {
+    const r = await fetch("status.json", {cache: "no-store"});
+    state = await r.json();
+  } catch (e) {
+    state = Object.assign(state || {runs: [], out: "?"}, {error: "dashboard server not reachable: " + e.message});
+  }
+  render();
+}
+poll();
+setInterval(poll, 10000);
+setInterval(render, 30000);   // keep "x min ago" fresh between polls
+</script>
+</body>
+</html>

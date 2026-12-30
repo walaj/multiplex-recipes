@@ -7,7 +7,7 @@ or patient-identifying data in it.
   useful, a `CLAUDE.md` (for a Claude session). Run reports go in `notes/`, named
   `YYYY-MM-DD_<what>.md`. Update the table in the top `README.md` when a folder is added.
 - **Cloud:** Google Cloud project `osteosarc`, zone `us-central1-a`. Results bucket
-  `gs://osteosarc-private/mcmicro-spot/<run-id>/`. The billing API is off on the
+  `gs://wala-lab-private/mcmicro-spot/<run-id>/`. The billing API is off on the
   project, so prices quoted in notes are estimates.
 - **Data:** prostate CyCIF slides are public on Backblaze:
   `https://f005.backblazeb2.com/file/prostate-spatial/neoadjuvant_prostate/mcmicro_p201/<slide>/`

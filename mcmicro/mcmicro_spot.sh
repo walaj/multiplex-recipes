@@ -5,10 +5,13 @@
 #   mcmicro_spot.sh run <image-url> [options]   one command: disk + Spot VM + run + upload + delete everything
 #       --markers URL     markers.csv (default: ../markers.csv next to registration/)
 #       --params FILE     MCMICRO params.yml (default: params_registered.yml; LSP slides: params_p201.yml)
-#       --out gs://...    results go to <out>/<run-id>/results/ (default: $MCMICRO_SPOT_OUT or gs://osteosarc-private/mcmicro-spot)
+#       --out gs://...    results go to <out>/<run-id>/results/ (default: $MCMICRO_SPOT_OUT or gs://wala-lab-private/mcmicro-spot)
 #       --machine TYPE    default n2-highmem-32 (256 GB; a 299 GB slide peaked at 107 GB)
 #       --on-demand       no Spot;  --keep-disk  do not delete the data disk on success
 #       --id NAME         run id (default: from the file name)
+#       --batch NAME      group label shown by the dashboard (dashboard/serve.py)
+#   mcmicro_spot.sh batch <urls.txt> [options]  `run` once per line of the file (blank lines and # comments skipped);
+#                                               same options as run (not --id); batch label = file name
 #   mcmicro_spot.sh status <run-id|config> [n]  events, log tail, live resources
 #   mcmicro_spot.sh ls                          every live mcmicro VM, disk, group and template (what you are paying for)
 #   mcmicro_spot.sh teardown <run-id|config> [--disk]   delete group + templates (disk only with --disk)
@@ -24,7 +27,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cmd=${1:-}; conf=${2:-}; opt=${3:-}
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 G="gcloud --quiet"
 
 # ---- pinned software for `image` (change deliberately, then rebuild) -----------
@@ -35,7 +38,7 @@ IMAGE_FAMILY=${IMAGE_FAMILY:-mcmicro}
 ZONE=${ZONE:-us-central1-a}
 
 if [[ $cmd == image ]]; then
-  RESULT=${IMAGE_BUILD_BUCKET:-gs://osteosarc-private/mcmicro-spot/image-build}/$(date -u +%Y%m%dT%H%M%SZ).result
+  RESULT=${IMAGE_BUILD_BUCKET:-gs://wala-lab-private/mcmicro-spot/image-build}/$(date -u +%Y%m%dT%H%M%SZ).result
   B=mcmicro-image-builder; name=mcmicro-${MCMICRO_REV:0:7}-nf${NXF_VER//./-}-$(date -u +%Y%m%d)
   $G compute instances create "$B" --zone "$ZONE" --machine-type e2-standard-8 \
     --image-family debian-12 --image-project debian-cloud --boot-disk-size 50GB --boot-disk-type pd-balanced \
@@ -63,17 +66,32 @@ if [[ $cmd == ls ]]; then
   exit 0
 fi
 
+if [[ $cmd == batch ]]; then
+  list=${2:-}; [[ -f $list ]] || usage
+  shift 2; label=$(basename "${list%.*}"); args=("$@")
+  for ((k = 0; k < ${#args[@]}; k++)); do [[ ${args[k]} == --batch ]] && label=${args[k+1]}; done
+  n=0; bad=0
+  while read -r u _; do
+    [[ -z $u || $u == \#* ]] && continue
+    n=$((n + 1)); echo "== [$n] $u"
+    "$0" run "$u" --batch "$label" "$@" < /dev/null || { bad=$((bad + 1)); echo "!! run failed for $u"; }
+  done < "$list"
+  echo "batch $label: $n launched, $bad failed to launch. Watch: $HERE/dashboard/serve.py   (live resources: $0 ls)"
+  exit $(( bad > 0 ))
+fi
+
 if [[ $cmd == run ]]; then
   url=${2:-}; [[ $url == http*://* || $url == gs://* ]] || usage
   shift 2
-  r_markers=; r_params=$HERE/params_registered.yml; r_out=${MCMICRO_SPOT_OUT:-gs://osteosarc-private/mcmicro-spot}
-  r_machine=n2-highmem-32; r_spot=1; r_del=1; r_id=
+  r_markers=; r_params=$HERE/params_registered.yml; r_out=${MCMICRO_SPOT_OUT:-gs://wala-lab-private/mcmicro-spot}
+  r_machine=n2-highmem-32; r_spot=1; r_del=1; r_id=; r_batch=
   while (( $# )); do
     case $1 in
       --markers) r_markers=$2; shift 2 ;;   --params) r_params=$(realpath "$2"); shift 2 ;;
       --out) r_out=${2%/}; shift 2 ;;       --machine) r_machine=$2; shift 2 ;;
       --id) r_id=$2; shift 2 ;;             --on-demand) r_spot=0; shift ;;
-      --keep-disk) r_del=0; shift ;;        *) echo "unknown option $1"; usage ;;
+      --keep-disk) r_del=0; shift ;;        --batch) r_batch=$2; shift 2 ;;
+      *) echo "unknown option $1"; usage ;;
     esac
   done
   file=$(basename "${url%%\?*}"); sample=${file%.ome.tif*}; sample=${sample%.tif*}
@@ -96,6 +114,7 @@ PARAMS=$r_params
 MACHINE=$r_machine
 SPOT=$r_spot
 DELETE_DISK_ON_SUCCESS=$r_del
+BATCH=$r_batch
 CONF
   echo "config: $conf"
   "$0" plan "$conf" && "$0" launch "$conf"
@@ -110,7 +129,7 @@ DISK_TYPE=pd-balanced; HEADROOM_PCT=40; DISK_GB=   # P201 used image + 21%
 MACHINE=n2-highmem-32; SPOT=1; MAX_SPOT_BOOTS=3
 PARAMS=$HERE/params_registered.yml; MARKERS_URL=
 UPLOAD="quantification segmentation qc"       # add probability-maps to keep those too
-NF_PROFILE=; DELETE_DISK_ON_SUCCESS=0; FETCH_STREAMS=16
+NF_PROFILE=; DELETE_DISK_ON_SUCCESS=0; FETCH_STREAMS=16; BATCH=
 source "$conf"
 : "${RUN_ID:?}" "${BUCKET:?}" "${SAMPLE:?}" "${IMAGE_URL:?}" "${MARKERS_URL:?}"
 BUCKET=${BUCKET%/}
@@ -145,6 +164,10 @@ launch)
   gcloud storage cp -q "$HERE/job.sh" "$BUCKET/bundle/job.sh"
   gcloud storage cp -q "$HERE/nextflow.config" "$BUCKET/bundle/nextflow.config"
   gcloud storage cp -q "$PARAMS" "$BUCKET/bundle/params.yml"
+  # run description for the dashboard (no secrets in it)
+  printf 'RUN_ID=%s\nSAMPLE=%s\nBATCH=%s\nIMAGE_URL=%s\nMACHINE=%s\nSPOT=%s\nPARAMS=%s\nLAUNCHED=%s\n' \
+    "$RUN_ID" "$SAMPLE" "$BATCH" "$IMAGE_URL" "$MACHINE" "$SPOT" "$(basename "$PARAMS")" "$(date -u +%FT%TZ)" |
+    gcloud storage cp -q - "$BUCKET/bundle/run.conf"
   cfg=$(mktemp)
   cat > "$cfg" <<CFG
 RUN_ID=$RUN_ID
