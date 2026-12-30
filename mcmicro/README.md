@@ -74,10 +74,18 @@ and Minerva Story (a shareable view of the slide), with the commands filled in f
 - **Preemption**: nothing to do. The VM group recreates the VM, Nextflow
   `-resume` skips finished steps; the step in progress starts over. After 3
   spot boots with no new finished step the group switches to on-demand.
-- **Failure** (Nextflow error, out of memory, bad URL): a `FAILED` event shows
+- **Out of memory**: nothing to do. Runs start on `n2-standard-32` (128 GB). If a step runs
+  out of memory, the VM is recreated as `n2-highmem-32` (256 GB, same CPUs) with the same
+  disk: the download and finished steps are kept, and the step that failed starts over. The
+  dashboard shows the move. It counts as out of memory when the kernel kills a process, under
+  1% of memory is free for 3 minutes, or the failed step's log has an allocation error. Out of
+  memory on the last type is a failure. `--machine A,B,C` sets the list, smallest first; one
+  type means no moving up. For a slide you expect to need over 120 GB (roughly 3.8 gigapixels
+  or more with `params_p201.yml`), `--machine n2-highmem-32` avoids paying for a failed try.
+- **Failure** (Nextflow error, bad URL, out of memory on the largest type): a `FAILED` event shows
   in `status`, the VM is deleted, **the disk is kept** (it is billed) so a
   relaunch can resume. Fix the cause, then `./mcmicro_spot.sh launch runs/<run-id>.conf`
-  (edit `MACHINE` there for more memory), or give up with
+  (edit `MACHINE` there for other machine types), or give up with
   `./mcmicro_spot.sh teardown <run-id> --disk`.
 - Logs: `status` shows the tail; full logs are in `<out>/<run-id>/logs/`, and
   trace / memory samples in `<out>/<run-id>/results/run_info/`.

@@ -31,6 +31,11 @@ Read `README.md` first; it is the user-facing how-to and has the measured number
   - A background process with a file open on the data disk makes `umount` fail; `job.sh` kills its sampler first.
 - **Tested:** full-size slide on-demand (see `../notes/2026-12-16_p201_run.md`); one-command
   Spot run of exemplar-001 with a forced preemption (recreated, finished, disk deleted).
+- **Machine ladder (2026-12-30):** `MACHINE=A,B` in a config, smallest first. One template per type and
+  model: `<group>-tpl`, `-tpl2`, .. (Spot) and `-od-tpl`, `-od-tpl2`, .. ; `job.sh` builds the names itself (`template`).
+  Out of memory (`out_of_memory`, `memory_guard`) -> event `STEP_UP`, template swap, VM recreated; the type that was
+  too small is noted in `.too_small` on the data disk. `job.sh` was run in a local container with stand-ins for
+  gcloud and nextflow (11 cases, one with a real kernel kill); no step-up has happened on a real VM yet.
 - **Not tested in the cloud:** the switch to on-demand after 3 stalled spot boots;
   skipping a finished step after a preemption (works locally); a GPU.
 - **Known gaps:** no maximum-hours cutoff for a hung run; results go to GCS only

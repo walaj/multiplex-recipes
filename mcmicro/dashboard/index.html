@@ -122,7 +122,7 @@ const STAGES = [
   ["MCquant", "MCquant"], ["upload", "Upload"], ["done", "Done"]];
 const STAGE_ORDER = Object.fromEntries(STAGES.map(([k], i) => [k, i]));
 const HEALTH = {
-  running: ["running", "h-running"], ok: ["done", "h-ok"], failed: ["failed", "h-failed"],
+  moving: ["moving to a larger VM", "h-warn"], running: ["running", "h-running"], ok: ["done", "h-ok"], failed: ["failed", "h-failed"],
   no_vm: ["no VM: preempted / waiting for capacity", "h-warn"], stale: ["no heartbeat", "h-warn"],
 };
 let state = null, filter = null, batch = new URLSearchParams(location.search).get("batch") || "";
@@ -202,6 +202,7 @@ function track(r) {
 
 function nowText(r) {
   const hb = r.heartbeat || {};
+  if (r.moving_to) return `ran out of memory; restarting the step on ${esc(r.moving_to)}`;
   switch (r.stage) {
     case "done": return `finished ${ago(r.ended)}`;
     case "failed": return `<span style="color:var(--fail)">${esc(r.failure || "failed")}</span>`;
@@ -259,7 +260,8 @@ function render() {
         const h = HEALTH[r.health] || [r.health.replace("vm_", "VM "), "h-warn"];
         const c = r.conf || {};
         const vm = r.vm ? `${esc(r.vm.machine)} <span class="sub">${r.vm.model === "SPOT" ? "spot" : "on-demand"}</span>`
-                        : `<span class="sub">${c.MACHINE ? esc(c.MACHINE) : "–"}</span>`;
+                        : `<span class="sub">${esc(r.machine || (c.MACHINE || "–").split(",")[0])}</span>`;
+        const up = r.stepped_up ? `<div class="sub">moved up after running out of memory</div>` : "";
         const boots = r.boots > 1 ? `<div class="sub">${r.boots} boots${r.switched_ondemand ? ", switched to on-demand" : ""}</div>` : "";
         return `<tr class="run" data-id="${esc(r.id)}">
           <td><div class="id">${esc(r.id)}</div><div class="sub">${esc(c.BATCH || "")}${c.BATCH && c.PARAMS ? " · " : ""}${esc(c.PARAMS || "")}</div></td>
@@ -268,7 +270,7 @@ function render() {
           <td><span class="pill ${h[1]}">${esc(h[0])}</span>${r.disk && r.stage === "failed" ? `<div class="sub">disk kept: ${r.disk.size_gb} GB</div>` : ""}</td>
           <td class="num">${dur(r.elapsed_s)}${boots}</td>
           <td class="num">${costCell(r)}</td>
-          <td>${vm}</td></tr>` + outputRow(r) + (open.has(r.id) ? details(r) : "");
+          <td>${vm}${up}</td></tr>` + outputRow(r) + (open.has(r.id) ? details(r) : "");
       }).join("") + `</tbody></table>`;
     document.querySelectorAll("tr.run").forEach(tr => tr.onclick = () => {
       const id = tr.dataset.id; open.has(id) ? open.delete(id) : open.add(id); render(); });

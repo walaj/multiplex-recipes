@@ -6,7 +6,8 @@
 #       --markers URL     markers.csv (default: ../markers.csv next to registration/)
 #       --params FILE     MCMICRO params.yml (default: params_registered.yml; LSP slides: params_p201.yml)
 #       --out gs://...    results go to <out>/<run-id>/results/ (default: $MCMICRO_SPOT_OUT or gs://wala-lab-private/mcmicro-spot)
-#       --machine TYPE    default n2-highmem-32 (256 GB; a 299 GB slide peaked at 107 GB)
+#       --machine A[,B..] machine types, smallest first; a run that runs out of memory moves to the next one
+#                         (default n2-standard-32,n2-highmem-32 = 128, then 256 GB; a 299 GB slide peaked at 107 GB)
 #       --on-demand       no Spot;  --keep-disk  do not delete the data disk on success
 #       --id NAME         run id (default: from the file name)
 #       --batch NAME      group label shown by the dashboard (dashboard/serve.py)
@@ -21,13 +22,14 @@
 # What happens after `run`: a data disk sized to the image is created; a Spot VM
 # downloads the image and runs MCMICRO from segmentation to quantification;
 # after a preemption Google recreates the VM and Nextflow -resume skips finished
-# steps (after 3 preemptions without progress it switches to on-demand); results
+# steps (after 3 preemptions without progress it switches to on-demand); out of
+# memory, it is recreated as the next --machine type in the same way; results
 # are uploaded; the VM and the disk are deleted. On failure the VM is deleted
 # and the disk is kept so a relaunch can resume; `ls` shows it.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cmd=${1:-}; conf=${2:-}; opt=${3:-}
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 G="gcloud --quiet"
 
 # ---- pinned software for `image` (change deliberately, then rebuild) -----------
@@ -84,7 +86,7 @@ if [[ $cmd == run ]]; then
   url=${2:-}; [[ $url == http*://* || $url == gs://* ]] || usage
   shift 2
   r_markers=; r_params=$HERE/params_registered.yml; r_out=${MCMICRO_SPOT_OUT:-gs://wala-lab-private/mcmicro-spot}
-  r_machine=n2-highmem-32; r_spot=1; r_del=1; r_id=; r_batch=
+  r_machine=n2-standard-32,n2-highmem-32; r_spot=1; r_del=1; r_id=; r_batch=
   while (( $# )); do
     case $1 in
       --markers) r_markers=$2; shift 2 ;;   --params) r_params=$(realpath "$2"); shift 2 ;;
@@ -102,6 +104,7 @@ if [[ $cmd == run ]]; then
     case $url in */registration/*) r_markers=${url%/registration/*}/markers.csv ;; *) r_markers=$(dirname "$url")/markers.csv ;; esac
   fi
   [[ -f $r_params ]] || { echo "no params file $r_params"; exit 1; }
+  [[ $r_machine =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || { echo "bad --machine '$r_machine' (comma-separated machine types, no spaces)"; exit 1; }
   mkdir -p "$HERE/runs"; conf=$HERE/runs/$r_id.conf
   cat > "$conf" <<CONF
 # written by: mcmicro_spot.sh run $url  ($(date -u +%FT%TZ))
@@ -127,14 +130,16 @@ fi
 [[ -n $cmd && -f $conf ]] || usage
 # ---- defaults ------------------------------------------------------------------
 DISK_TYPE=pd-balanced; HEADROOM_PCT=40; DISK_GB=   # P201 used image + 21%
-MACHINE=n2-highmem-32; SPOT=1; MAX_SPOT_BOOTS=3
+MACHINE=n2-standard-32,n2-highmem-32; SPOT=1; MAX_SPOT_BOOTS=3
 PARAMS=$HERE/params_registered.yml; MARKERS_URL=
 UPLOAD="quantification segmentation qc"       # add probability-maps to keep those too
 NF_PROFILE=; DELETE_DISK_ON_SUCCESS=0; FETCH_STREAMS=16; BATCH=
 source "$conf"
 : "${RUN_ID:?}" "${BUCKET:?}" "${SAMPLE:?}" "${IMAGE_URL:?}" "${MARKERS_URL:?}"
 BUCKET=${BUCKET%/}
-N=mcmicro-$RUN_ID; DISK=${DISK:-$N-data}; GROUP=$N; TPL=$N-tpl; OD_TPL=$N-od-tpl
+N=mcmicro-$RUN_ID; DISK=${DISK:-$N-data}; GROUP=$N
+IFS=, read -ra MACHINES <<< "$MACHINE"
+for m in "${MACHINES[@]}"; do [[ $m =~ ^[a-z0-9]+(-[a-z0-9]+)+$ ]] || { echo "bad machine type '$m' in '$MACHINE' (comma-separated, no spaces)"; exit 1; }; done
 PROJECT=$(gcloud config get-value project 2>/dev/null)
 
 url_size() {  # bytes, or 0 if the object cannot be read (a 404 page has a content-length too, so check the status)
@@ -157,7 +162,7 @@ plan)
   [[ ${m:-0} -gt 0 ]] || { echo "cannot read markers $MARKERS_URL (give --markers URL)"; exit 1; }
   awk -v b="$b" -v u="$IMAGE_URL" 'BEGIN{printf "image %.1f GB  %s\n", b/1e9, u}'
   echo "run $RUN_ID: data disk $DISK = $(disk_gb) GB $DISK_TYPE (image +${HEADROOM_PCT}%), zone $ZONE"
-  echo "VM $MACHINE, spot=$SPOT (on-demand after $MAX_SPOT_BOOTS stalled spot boots), image family $IMAGE_FAMILY"
+  echo "VM ${MACHINE//,/, then if out of memory }, spot=$SPOT (on-demand after $MAX_SPOT_BOOTS stalled spot boots), image family $IMAGE_FAMILY"
   echo "params: $PARAMS; results -> $BUCKET/results/ ($UPLOAD)"
   ;;
 launch)
@@ -182,21 +187,28 @@ UPLOAD="$UPLOAD"
 NF_PROFILE=$NF_PROFILE
 FETCH_STREAMS=$FETCH_STREAMS
 MAX_SPOT_BOOTS=$MAX_SPOT_BOOTS
-ONDEMAND_TEMPLATE=$([[ $SPOT == 1 ]] && echo "$OD_TPL")
+GROUP=$GROUP
+MACHINES="${MACHINES[*]}"
 DELETE_DISK_ON_SUCCESS=$DELETE_DISK_ON_SUCCESS
 CFG
   if ! $G compute disks describe "$DISK" --zone "$ZONE" >/dev/null 2>&1; then
     gb=$(disk_gb); echo "creating disk $DISK: ${gb} GB $DISK_TYPE"
     $G compute disks create "$DISK" --zone "$ZONE" --size "${gb}GB" --type "$DISK_TYPE" --labels "mcmicro-run=$RUN_ID"
   else echo "disk $DISK exists; reusing (fetch and finished pipeline steps are kept)"; fi
-  mk_tpl() {  # name [spot flag]
+  mk_tpl() {  # name machine [spot flag]
     $G compute instance-templates describe "$1" >/dev/null 2>&1 && $G compute instance-templates delete "$1"
-    $G compute instance-templates create "$1" --machine-type "$MACHINE" "${@:2}" \
+    $G compute instance-templates create "$1" --machine-type "$2" "${@:3}" \
       --image-family "$IMAGE_FAMILY" --image-project "$PROJECT" --boot-disk-size 50GB --boot-disk-type pd-balanced \
       --scopes cloud-platform --labels "mcmicro-run=$RUN_ID" \
       --metadata "startup-script-url=$BUCKET/bundle/job.sh" --metadata-from-file "mcmicro-config=$cfg"
   }
-  if [[ $SPOT == 1 ]]; then mk_tpl "$TPL" --provisioning-model=SPOT; mk_tpl "$OD_TPL"; else mk_tpl "$TPL"; fi
+  # one template per machine type, Spot (-tpl, -tpl2, ..) and on-demand (-od-tpl, -od-tpl2, ..); job.sh relies on the names
+  for i in "${!MACHINES[@]}"; do
+    n=$((i + 1)); [[ $n == 1 ]] && n=
+    if [[ $SPOT == 1 ]]; then mk_tpl "$N-tpl$n" "${MACHINES[i]}" --provisioning-model=SPOT; fi
+    mk_tpl "$N-od-tpl$n" "${MACHINES[i]}"
+  done
+  if [[ $SPOT == 1 ]]; then TPL=$N-tpl; else TPL=$N-od-tpl; fi
   $G compute instance-groups managed create "$GROUP" --zone "$ZONE" --template "$TPL" --size 1 --base-instance-name "$GROUP"
   echo "launched. follow with: $0 status $conf"
   ;;
@@ -209,7 +221,7 @@ status)
   ;;
 teardown)
   $G compute instance-groups managed delete "$GROUP" --zone "$ZONE" 2>/dev/null || true
-  for t in "$TPL" "$OD_TPL"; do $G compute instance-templates delete "$t" 2>/dev/null || true; done
+  for t in $($G compute instance-templates list --filter "name~^$N-(od-)?tpl[0-9]*\$" --format 'value(name)'); do $G compute instance-templates delete "$t" 2>/dev/null || true; done
   [[ $opt == --disk ]] && $G compute disks delete "$DISK" --zone "$ZONE"
   echo "remaining:"; $G compute disks list --filter "name=$DISK" --format 'table(name,sizeGb,users.basename())'
   ;;

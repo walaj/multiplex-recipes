@@ -4,6 +4,8 @@
 # without recreating anything). The VM is a managed instance group of size 1:
 # when a Spot VM is preempted the group recreates it, this script runs again
 # and Nextflow `-resume` skips every pipeline step that already finished.
+# When a step runs out of memory, the VM is recreated as the next machine type
+# in MACHINES in the same way.
 # All state is on the data disk; small marker files are mirrored to the bucket.
 #
 #   attach + (first time) format the data disk
@@ -30,6 +32,7 @@ MIG=$(md instance/attributes/created-by | sed 's#.*/##')
 MNT=/mnt/data
 S=$MNT/$SAMPLE                # the MCMICRO project directory for this sample
 G="gcloud --quiet"
+echo -900 > /proc/$$/oom_score_adj   # when memory runs out, kill the pipeline step, not this script (children inherit it; containers do not)
 log "=== $ME ($MACHINE, $MODEL, $ZONE) run=$RUN_ID sample=$SAMPLE group=$MIG boot; mcmicro $MCMICRO_REV, nextflow $NXF_VER ==="
 
 # ---- log mirror + event markers in the bucket --------------------------------
@@ -86,6 +89,22 @@ fatal() {  # unrecoverable: record it, keep the disk, stop the VM group
   delete_group
   exit 1
 }
+# ---- replace this VM by one from another template; the data disk carries over ----
+template() {  # template <index in MACHINES> <SPOT|ONDEMAND>   (same names as in mcmicro_spot.sh)
+  local n=$(( $1 + 1 )); (( n == 1 )) && n=
+  [[ $2 == SPOT ]] && echo "$GROUP-tpl$n" || echo "$GROUP-od-tpl$n"
+}
+move_to() {  # move_to <template>; only returns if it failed
+  sync; cd /; umount "$MNT"
+  $G compute instance-groups managed set-instance-template "$MIG" --zone "$ZONE" --template "$1" &&
+    $G compute instance-groups managed recreate-instances "$MIG" --zone "$ZONE" --instances "$ME" &&
+    { push_log; exit 0; }
+  mount -o noatime "$DEV" "$MNT"
+  return 1
+}
+read -ra LADDER <<< "${MACHINES:-$MACHINE}"
+TIER=0; for i in "${!LADDER[@]}"; do [[ ${LADDER[i]} == "$MACHINE" ]] && TIER=$i; done
+
 # Preemption gives ~30 s: record it and flush.
 trap 'log "SIGTERM (preempted=$(md instance/preempted))"; sync; push_log; exit 0' TERM
 
@@ -116,18 +135,22 @@ mkdir -p "$S/registration"
 log "mounted: $(df -h --output=size,used,avail "$MNT" | tail -1)"
 
 # ---- repeated preemption at the same point -> switch the group to on-demand ----
-# "Same point" = same number of finished pipeline steps (or, while fetching,
-# the same number of GB on disk) as the previous MAX_SPOT_BOOTS spot boots.
-if [[ -f $S/.fetch_done ]]; then SIG="run:$(steps_done)"; else SIG="fetch:$(du -s -BG "$S/registration" | cut -f1)"; fi
-if [[ $MODEL == SPOT && -n "$MIG" && -n "${ONDEMAND_TEMPLATE:-}" ]]; then
+# "Same point" = same machine type and number of finished pipeline steps (or, while
+# fetching, the same number of GB on disk) as the previous MAX_SPOT_BOOTS spot boots.
+if [[ -f $S/.fetch_done ]]; then SIG="run:$(steps_done)@$MACHINE"; else SIG="fetch:$(du -s -BG "$S/registration" | cut -f1)@$MACHINE"; fi
+if [[ $MODEL == SPOT && -n "$MIG" ]]; then
   same=$(tail -n "$MAX_SPOT_BOOTS" "$S/boots.log" 2>/dev/null | awk -v s="$SIG" '$3=="SPOT" && $4==s' | wc -l)
   if (( same >= MAX_SPOT_BOOTS )); then
     event SWITCH_ONDEMAND "$same spot boots without progress at $SIG"
-    echo "$(date -u +%FT%TZ) $ME $MODEL $SIG switch" >> "$S/boots.log"; sync; cd /; umount "$MNT"
-    $G compute instance-groups managed set-instance-template "$MIG" --zone "$ZONE" --template "$ONDEMAND_TEMPLATE" &&
-      $G compute instance-groups managed recreate-instances "$MIG" --zone "$ZONE" --instances "$ME"
-    push_log; exit 0
+    echo "$(date -u +%FT%TZ) $ME $MODEL $SIG switch" >> "$S/boots.log"
+    move_to "$(template "$TIER" ONDEMAND)" || log "could not switch to on-demand; continuing on Spot"
   fi
+fi
+# A relaunch starts on the first machine type again: skip those already found too small.
+TOO_SMALL=-1; for i in "${!LADDER[@]}"; do grep -qx "${LADDER[i]}" "$S/.too_small" 2>/dev/null && TOO_SMALL=$i; done
+if (( TIER <= TOO_SMALL && TOO_SMALL + 1 < ${#LADDER[@]} )) && [[ -n "$MIG" ]]; then
+  event STEP_UP "${LADDER[TOO_SMALL+1]} ($MACHINE ran out of memory in an earlier launch)"
+  move_to "$(template $((TOO_SMALL + 1)) "$MODEL")" || fatal "cannot move to ${LADDER[TOO_SMALL+1]}"
 fi
 echo "$(date -u +%FT%TZ) $ME $MODEL $SIG" >> "$S/boots.log"
 event BOOT "$SIG boot $(wc -l < "$S/boots.log")"
@@ -166,6 +189,37 @@ if [[ ! -f $S/.fetch_done ]]; then
 fi
 gcloud storage cp -q "$BUCKET/bundle/nextflow.config" "$S/spot.config" || fatal "cannot fetch nextflow.config"
 
+# ---- out of memory? ------------------------------------------------------------
+# Three signs: the kernel killed a process; almost no memory was left for 3 minutes (the
+# VM then crawls instead of failing); or the failed step's own log reports an allocation error.
+OOM_FLAG=/run/mcmicro-oom; rm -f "$OOM_FLAG"
+oom_kills() { awk '$1=="oom_kill"{n=$2} END{print n+0}' "${VMSTAT:-/proc/vmstat}"; }
+mem_free_pct() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d\n", 100*a/t}' "${MEMINFO:-/proc/meminfo}"; }
+memory_guard() {  # beside nextflow: stop the containers when memory has run out, in case the step hangs
+  local low=0
+  while sleep "${GUARD_S:-10}"; do
+    if (( $(oom_kills) > OOM_BASE )); then
+      echo "the kernel killed a process" > "$OOM_FLAG"; sleep $(( ${GUARD_S:-10} * 6 ))   # normally the step fails by itself
+    elif (( $(mem_free_pct) < 1 )); then
+      (( ++low >= 18 )) || continue
+      echo "under 1% of memory free for 3 minutes" > "$OOM_FLAG"
+    else low=0; continue
+    fi
+    docker ps -q | xargs -r docker kill; return
+  done
+}
+out_of_memory() {  # after a failed run: prints the reason, or returns 1
+  local f d
+  (( $(oom_kills) > OOM_BASE )) && { echo "the kernel killed a process"; return 0; }
+  [[ -s $OOM_FLAG ]] && { cat "$OOM_FLAG"; return 0; }
+  while read -r f; do
+    d=$(dirname "$f"); [[ $(cat "$d/.exitcode" 2>/dev/null) == 0 ]] && continue
+    grep -qE 'MemoryError|Unable to allocate|std::bad_alloc|Cannot allocate memory|OutOfMemoryError|OOM when allocating' "$f" &&
+      { echo "the step could not allocate memory"; return 0; }
+  done < <(find "$S/work" -mindepth 3 -maxdepth 3 -name .command.log -newer "$S/.run_started" 2>/dev/null)
+  return 1
+}
+
 # ---- run -----------------------------------------------------------------------
 # Memory samples every 15 s: time, used GB, available GB, images of the running containers.
 ( while sleep 15; do
@@ -175,13 +229,22 @@ SAMPLER=$!
 cd "$S" || fatal "no sample dir"
 if [[ ! -f $S/.run_done ]]; then
   n=$(ls nf_trace.*.txt 2>/dev/null | wc -l); [[ -f nf_trace.txt ]] && mv nf_trace.txt "nf_trace.$n.txt"
-  phase run
+  phase run; touch "$S/.run_started"; OOM_BASE=$(oom_kills)
+  memory_guard & GUARD=$!
   log "starting nextflow (finished steps so far: $(steps_done))"
   nextflow run labsyspharm/mcmicro -r "$MCMICRO_REV" --in "$S" --publish_dir_mode link \
     -c "$S/spot.config" -w "$S/work" -resume -ansi-log false ${NF_PROFILE:+-profile "standard,$NF_PROFILE"} \
     >> "$S/nextflow.out" 2>&1
-  rc=$?
+  rc=$?; kill "$GUARD" 2>/dev/null
   tail -n 25 "$S/nextflow.out"
+  if [[ $rc != 0 ]] && ! shutting_down && why=$(out_of_memory); then
+    push_diag; next=${LADDER[TIER+1]:-}
+    [[ -n "$next" && -n "$MIG" ]] || fatal "out of memory on $MACHINE ($why), and no larger machine type to move to (relaunch with a larger MACHINE)"
+    echo "$MACHINE" >> "$S/.too_small"
+    event STEP_UP "$next ($MACHINE ran out of memory: $why)"
+    kill "$SAMPLER" 2>/dev/null; sleep 1   # it holds metrics.tsv open, which keeps the disk busy
+    move_to "$(template $((TIER + 1)) "$MODEL")" || fatal "out of memory on $MACHINE, and could not move to $next"
+  fi
   [[ $rc == 0 ]] || fatal "nextflow exited $rc (see logs/ and results/run_info/; relaunch resumes after the last finished step)"
   ls "$S"/quantification/*.csv >/dev/null 2>&1 || fatal "nextflow succeeded but wrote no quantification table"
   touch "$S/.run_done"; event RUN_DONE "$(steps_done) steps"

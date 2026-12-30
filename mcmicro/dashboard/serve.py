@@ -28,7 +28,8 @@ PIPELINE = [           # container image substring -> step label, in pipeline or
 
 # List prices, us-central1, USD, read 2026-12-30; edit here when they change or for another machine type.
 # VM: gcloud-compute.com (third party); disk and external IP: cloud.google.com. Spot prices move.
-VM_PER_H = {"n2-highmem-32": {"SPOT": 1.2575, "ONDEMAND": 2.0962}}   # vCPU + memory
+VM_PER_H = {"n2-standard-32": {"SPOT": 0.9321, "ONDEMAND": 1.5539},   # vCPU + memory
+            "n2-highmem-32": {"SPOT": 1.2575, "ONDEMAND": 2.0962}}
 IP_PER_H = {"SPOT": 0.0025, "ONDEMAND": 0.005}
 DISK_PER_GB_H = 0.000136986                                          # pd-balanced
 B2_EGRESS_PER_GB = 0.01    # billed to the bucket owner by Backblaze, only beyond 3x the average monthly storage
@@ -249,7 +250,7 @@ def cost(ev, hb, conf, vm, disk, stops, t_now):
             segs[-1] = live
         else:                       # recreated, not booted far enough to report yet
             segs.append(live)
-    ends = [parse_t(e["time"]) for e in ev if e["name"] in ("DONE", "FAILED")]
+    ends = [parse_t(e["time"]) for e in ev if e["name"] in ("DONE", "FAILED", "STEP_UP", "SWITCH_ONDEMAND")]
     vm_usd = boot_usd = 0.0
     unpriced = None
     for i, (t0, name, machine, model) in enumerate(segs):
@@ -351,6 +352,10 @@ def derive(r, vms, disks, stops=()):
         health = "running"
 
     boots = [e for e in ev if e["name"] == "BOOT"]
+    ups = [e for e in ev if e["name"] == "STEP_UP"]
+    moving = ups[-1]["text"].split()[0] if ups and ups[-1] is ev[-1] and ups[-1]["text"] else None
+    if moving:
+        health = "moving"         # out of memory; the larger VM has not started yet
     launched = conf.get("LAUNCHED") or (ev[0]["time"] if ev else None)
     end = next((e["time"] for e in reversed(ev) if e["name"] in ("DONE", "FAILED")), None) if terminal else None
     t0, t1 = parse_t(launched), parse_t(end) or t_now
@@ -361,6 +366,8 @@ def derive(r, vms, disks, stops=()):
         "heartbeat": hb, "heartbeat_age_s": hb_age, "launched": launched, "ended": end,
         "elapsed_s": (t1 - t0).total_seconds() if t0 else None,
         "boots": len(boots), "spot_boots": sum(1 for e in boots if e["model"] == "SPOT"),
+        "machine": boots[-1]["machine"] if boots else None,
+        "stepped_up": len(ups), "moving_to": moving,
         "switched_ondemand": "SWITCH_ONDEMAND" in names, "failure": fail,
         "vm": {"name": vm["name"], "status": vm["status"],
                "model": vm.get("scheduling", {}).get("provisioningModel", "STANDARD"),
