@@ -118,6 +118,7 @@ class Collector:
         self.cloud, self.out, self.batch = cloud, out.rstrip("/"), batch
         self.bucket, self.prefix = m.group(1), (m.group(2) + "/" if m.group(2) else "")
         self.cache = {}  # object name -> (updated, text)
+        self.outputs = {}  # run id -> (time listed, files) for finished runs
         self.status = {"generated": None, "out": self.out, "runs": [], "resources": {}, "error": "starting..."}
         self.lock = threading.Lock()
 
@@ -128,6 +129,20 @@ class Collector:
         t = self.cloud.read_object(self.bucket, o["name"])
         self.cache[o["name"]] = (o["updated"], t)
         return t
+
+    def output_files(self, rid, names):
+        """Files in <run>/results/, once uploading has begun. A finished run is re-listed every 10 min."""
+        if "RUN_DONE" not in names and "DONE" not in names:
+            return []
+        c = self.outputs.get(rid)
+        if c and time.time() - c[0] < 600:
+            return c[1]
+        base = f"{self.prefix}{rid}/results/"
+        files = [{"path": o["name"][len(base):], "size": int(o.get("size", 0))}
+                 for o in self.cloud.list_objects(self.bucket, base, "**") if not o["name"].endswith("/")]
+        if "DONE" in names:
+            self.outputs[rid] = (time.time(), files)
+        return files
 
     def collect(self):
         objs = self.cloud.list_objects(self.bucket, self.prefix,
@@ -170,6 +185,7 @@ class Collector:
                 continue
             out.append(derive(r, [v for v in vms if v.get("labels", {}).get("mcmicro-run") == rid],
                               [d for d in disks if d["name"] == f"mcmicro-{rid}-data"], stops))
+            out[-1]["outputs"] = self.output_files(rid, [e["name"] for e in r["events"]])
         known = {r["id"] for r in runs.values()}
         res = {
             "vms": [{"name": v["name"], "status": v["status"], "run": v.get("labels", {}).get("mcmicro-run"),

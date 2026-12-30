@@ -38,7 +38,12 @@ The page shows one row per run, with where it is in Launched -> Download image -
 S3segmenter -> MCquant -> Upload -> Done. It also shows download progress, the
 running container and RAM in use, elapsed time, boots and preemptions, and failures
 with the reason. A table at the bottom lists every live mcmicro VM and disk (what
-you are paying for). Click a row to see its last events and a link to the results.
+you are paying for).
+
+Under each run is the bucket folder its **output** goes to, with the number of files and total
+size once they are there, and whether the VM and data disk are gone. Nothing is uploaded until
+MCquant finishes; before that, output exists only on the run's data disk. Click a row to
+see every output file, a download command for each, and the run's events.
 
 **Est. cost** is the running total per run, split into VM (CPU and memory, which are
 billed together for as long as the VM exists) and disk (data and boot disk). It is

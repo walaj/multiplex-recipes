@@ -76,6 +76,13 @@
                  white-space: pre-wrap; color: var(--muted); }
   .details .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; }
   .details .kv span:nth-child(odd) { color: var(--muted); }
+  tr.run:has(+ tr.out) td { border-bottom: 0; }
+  .out td { padding-top: 0; font-size: 12.5px; }
+  .out code, .files code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+  .copy { font: inherit; font-size: 11.5px; padding: 1px 8px; cursor: pointer; color: var(--ink);
+          background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+  .files { margin: 10px 0; display: grid; grid-template-columns: max-content max-content 1fr; gap: 2px 16px; }
+  .files .dir { grid-column: 1 / -1; margin-top: 6px; }
   h2 { font-size: 14px; margin: 26px 0 8px; font-weight: 650; }
   .res td, .res th { font-size: 12.5px; }
   .empty { color: var(--muted); padding: 28px; text-align: center; background: var(--panel);
@@ -261,27 +268,79 @@ function render() {
           <td><span class="pill ${h[1]}">${esc(h[0])}</span>${r.disk && r.stage === "failed" ? `<div class="sub">disk kept: ${r.disk.size_gb} GB</div>` : ""}</td>
           <td class="num">${dur(r.elapsed_s)}${boots}</td>
           <td class="num">${costCell(r)}</td>
-          <td>${vm}</td></tr>` + (open.has(r.id) ? details(r) : "");
+          <td>${vm}</td></tr>` + outputRow(r) + (open.has(r.id) ? details(r) : "");
       }).join("") + `</tbody></table>`;
     document.querySelectorAll("tr.run").forEach(tr => tr.onclick = () => {
       const id = tr.dataset.id; open.has(id) ? open.delete(id) : open.add(id); render(); });
+    document.querySelectorAll("#board .copy").forEach(b => b.onclick = () => copy(b, b.dataset.t));
   }
   resources(s.resources || {});
   recipes();
 }
 
+async function copy(b, text) {
+  const was = b.textContent;
+  try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; }
+  catch { b.textContent = "Select it"; }
+  setTimeout(() => b.textContent = was, 1500);
+}
+
+// ---- where a run's output goes: always shown under its row -------------------------
+const resultsOf = r => `${state.out}/${r.id}/results/`;
+const consoleUrl = gs => gs.replace(/^gs:\/\//, "https://console.cloud.google.com/storage/browser/");
+const size = b => b >= 1e9 ? gb(b) : b >= 1e6 ? (b / 1e6).toFixed(0) + " MB" : Math.max(1, Math.round(b / 1e3)) + " kB";
+function outputRow(r) {
+  const gs = resultsOf(r), f = r.outputs || [], bytes = f.reduce((a, x) => a + x.size, 0);
+  const n = f.length ? `${f.length} file${f.length === 1 ? "" : "s"}, ${size(bytes)}` : "";
+  const path = `<code>${esc(gs)}</code> <button type="button" class="copy" data-t="${esc(gs)}">Copy path</button>`;
+  const link = f.length ? ` <a href="${esc(consoleUrl(gs))}" target="_blank" rel="noopener">Open in Google Cloud</a>` : "";
+  let text;
+  if (r.stage === "done") {
+    const left = [r.vm && "VM", r.disk && "data disk"].filter(Boolean).join(" and ");
+    text = `<b>Output saved to</b> ${path}${link} <span class="sub">${n || "no files found there"} · ` +
+      (left ? `<b style="color:var(--warn)">${left} still being deleted or left behind (billed)</b>` : "VM and data disk deleted") + `</span>`;
+  } else if (r.stage === "upload") {
+    text = `<b>Output uploading to</b> ${path}${link} <span class="sub">${n ? n + " so far" : "starting"}</span>`;
+  } else if (r.stage === "failed") {
+    text = `<b>Output would go to</b> ${path}${link} <span class="sub">${n ? n + " uploaded before it failed" : "nothing uploaded"}` +
+      (r.disk ? ` · finished steps are on the kept disk <code>${esc(r.disk.name)}</code> (billed)` : "") + `</span>`;
+  } else {
+    text = `<b>Output will go to</b> ${path} <span class="sub">uploaded after MCquant; until then it is only on the run's data disk</span>`;
+  }
+  return `<tr class="out"><td colspan="7">${text}</td></tr>`;
+}
+
+const FOLDERS = {
+  quantification: "cell tables: one row per cell, with marker intensities, position and shape",
+  segmentation: "label masks: each cell's pixels hold its ID",
+  qc: "images and logs for checking the segmentation",
+  "probability-maps": "UnMICST nucleus and boundary probabilities",
+  run_info: "run summary, parameters, markers, timing and memory",
+};
+function fileList(r) {
+  const f = r.outputs || [], gs = resultsOf(r);
+  if (!f.length) return "";
+  const by = {};
+  f.forEach(x => (by[x.path.includes("/") ? x.path.split("/")[0] : ""] ||= []).push(x));
+  const rank = d => { const i = Object.keys(FOLDERS).indexOf(d); return i < 0 ? 99 : i; };
+  return `<div class="files">` + Object.keys(by).sort((a, b) => rank(a) - rank(b)).map(d =>
+    `<div class="dir"><b>${esc(d || "results")}/</b> <span class="sub">${esc(FOLDERS[d] || "")}</span></div>` +
+    by[d].map(x => `<button type="button" class="copy" data-t="${esc(`gcloud storage cp "${gs}${x.path}" .`)}">Copy download command</button>` +
+      `<span class="num">${size(x.size)}</span><code>${esc(x.path)}</code>`).join("")).join("") + `</div>`;
+}
+
 function details(r) {
   const c = r.conf || {}, hb = r.heartbeat || {};
-  const console = state.out.replace(/^gs:\/\//, "https://console.cloud.google.com/storage/browser/") + "/" + encodeURIComponent(r.id);
+  const folder = `${state.out}/${r.id}/`;
   const kv = [
     ["image", c.IMAGE_URL ? esc(c.IMAGE_URL) : "–"],
     ["launched", r.launched ? esc(r.launched.replace("T", " ").slice(0, 19)) + " UTC" : "–"],
     ["heartbeat", r.heartbeat_age_s != null ? dur(r.heartbeat_age_s) + " ago" + (hb.vm ? ` from ${esc(hb.vm)}` : "") : "none yet"],
     ["data disk", r.disk ? `${esc(r.disk.name)} (${r.disk.size_gb} GB)` + (hb.disk_used ? `, ${gb(hb.disk_used)} used` : "") : "none"],
-    ["results", `<a href="${console}" target="_blank" rel="noopener">${esc(state.out + "/" + r.id)}/</a>`],
+    ["run folder", `<a href="${esc(consoleUrl(folder))}" target="_blank" rel="noopener">${esc(folder)}</a> (settings, events and logs, plus results/)`],
   ];
   const ev = (r.events || []).map(e => `${e.time.replace("T", " ").slice(0, 19)}  ${e.name.padEnd(15)} ${e.model.padEnd(8)} ${e.text}`).join("\n");
-  return `<tr class="details"><td colspan="7"><div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>
+  return `<tr class="details"><td colspan="7"><div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>${fileList(r)}
     <pre>${esc(ev) || "no events yet"}</pre></td></tr>`;
 }
 
@@ -319,7 +378,7 @@ function recipes() {
   const obj = /p201/.test(c.PARAMS || "") ? "cellRing" : "cell";     // mask name depends on the S3segmenter version
   const vars = `S=${c.SAMPLE}\nD=~/mcmicro_results/$S\nIMG=/path/to/$S.ome.tif`;
   const get = /^gs:/.test(c.IMAGE_URL) ? `gcloud storage cp "${c.IMAGE_URL}" "$IMG"` : `curl -L -C - -o "$IMG" "${c.IMAGE_URL}"`;
-  const have = r && r.stage !== "launched" && r.stage !== "fetch" && (r.heartbeat || {}).have, size = have ? ` (${gb(have)})` : "";
+  const have = r && r.stage !== "launched" && r.stage !== "fetch" && (r.heartbeat || {}).have, imgSize = have ? ` (${gb(have)})` : "";
   const cmd = t => `<div class="cmd"><button type="button">Copy</button><pre>${esc(t)}</pre></div>`;
   const sec = (id, title, sub, body) => {
     const was = document.getElementById(id);
@@ -330,7 +389,7 @@ function recipes() {
     sec("n-files", "1. Get the files ready", "both tools use this; do it first", `
       <p>Both tools run on your own computer and need the registered image. Set <code>IMG</code> to your copy of it, and run the
       later commands in the same terminal window so these names stay set.</p>` + cmd(vars) + `
-      <p>No copy yet? Download it${size}:</p>` + cmd(get) + `
+      <p>No copy yet? Download it${imgSize}:</p>` + cmd(get) + `
       <p>Fetch the cell table and lay the files out the way CyLinter expects. The image is linked, not copied.</p>` +
       cmd(`mkdir -p $D/in/$S/registration $D/in/$S/quantification
 ln -sf "$IMG" $D/in/$S/registration/$S.ome.tif
@@ -390,11 +449,7 @@ python ~/git/minerva-author/src/app.py`) + `<ol>
       cmd(`cd /path/to/published/story\npython3 -m http.server 8000`) + `
       <p>To share it, put that folder on any static web host. Anyone with the link can then see the slide, so check that it may be public.
       <a href="https://www.minerva.im" target="_blank" rel="noopener">Minerva guide</a></p>`);
-  document.querySelectorAll("#next .cmd button").forEach(b => b.onclick = async () => {
-    try { await navigator.clipboard.writeText(b.nextElementSibling.textContent); b.textContent = "Copied"; }
-    catch { b.textContent = "Select it"; }
-    setTimeout(() => b.textContent = "Copy", 1500);
-  });
+  document.querySelectorAll("#next .cmd button").forEach(b => b.onclick = () => copy(b, b.nextElementSibling.textContent));
 }
 
 async function poll() {
